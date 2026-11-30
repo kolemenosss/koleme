@@ -2,6 +2,10 @@
 
 import { useState, useEffect, useRef } from "react";
 import { createClient, User } from "@supabase/supabase-js";
+import ReactMarkdown from "react-markdown";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import remarkGfm from "remark-gfm";
 import {
   Upload,
   Send,
@@ -405,13 +409,27 @@ export default function StudyBuddyApp() {
     setUploading(false);
   };
 
-  // Ερώτηση στον StudyBuddy AI Agent
+  // Ερώτηση στον StudyBuddy AI Agent (με έλεγχο ύπαρξης PDF στο μάθημα)
   const sendAiMessage = async (customPrompt?: string) => {
     const query = customPrompt || aiInput;
     if (!query.trim() || aiLoading) return;
 
     setAiMessages((prev) => [...prev, { role: "user", text: query }]);
     if (!customPrompt) setAiInput("");
+
+    // Έλεγχος αν το τρέχον μάθημα έχει ανεβασμένο υλικό (PDF)
+    const courseData = coursesMap[courseName];
+    if (!courseData || courseData.chunkCount === 0) {
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          role: "ai",
+          text: `Δεν υπάρχει ακόμα ανεβασμένο υλικό (PDF) για το μάθημα **«${courseName}»**. Ανέβασε πρώτα ένα PDF από το μενού αριστερά για να μπορώ να απαντήσω πάνω στην ύλη του.`,
+        },
+      ]);
+      return;
+    }
+
     setAiLoading(true);
 
     try {
@@ -810,7 +828,7 @@ export default function StudyBuddyApp() {
             </div>
           </div>
 
-          {/* Περιοχή Ανάγνωσης & Συνομιλίας με τον AI Tutor */}
+          {/* Περιοχή Ανάγνωσης & Συνομιλίας με τον AI Tutor (Rich Markdown & LaTeX) */}
           <div className="flex-1 overflow-y-auto py-4 space-y-4 pr-2">
             {aiMessages.length === 0 && (
               <div className="text-center text-slate-400 text-sm mt-16 max-w-md mx-auto space-y-2">
@@ -827,13 +845,82 @@ export default function StudyBuddyApp() {
             {aiMessages.map((msg, idx) => (
               <div
                 key={idx}
-                className={`p-4 rounded-xl text-sm whitespace-pre-wrap leading-relaxed ${
+                className={`p-4 rounded-xl text-sm leading-relaxed ${
                   msg.role === "user"
-                    ? "bg-indigo-600 text-white ml-12"
+                    ? "bg-indigo-600 text-white ml-12 whitespace-pre-wrap"
                     : "bg-slate-800/90 border border-slate-700/60 text-slate-100 mr-4"
                 }`}
               >
-                {msg.text}
+                {msg.role === "user" ? (
+                  msg.text
+                ) : (
+                  <ReactMarkdown
+                    remarkPlugins={[remarkMath, remarkGfm]}
+                    rehypePlugins={[rehypeKatex]}
+                    components={{
+                      h1: ({ ...props }) => (
+                        <h1
+                          className="text-lg font-bold text-indigo-300 mt-3 mb-2 border-b border-slate-700 pb-1"
+                          {...props}
+                        />
+                      ),
+                      h2: ({ ...props }) => (
+                        <h2 className="text-base font-bold text-indigo-300 mt-3 mb-1.5" {...props} />
+                      ),
+                      h3: ({ ...props }) => (
+                        <h3 className="text-sm font-semibold text-emerald-300 mt-2.5 mb-1" {...props} />
+                      ),
+                      p: ({ ...props }) => <p className="mb-2.5 last:mb-0" {...props} />,
+                      ul: ({ ...props }) => (
+                        <ul className="list-disc pl-5 mb-2.5 space-y-1" {...props} />
+                      ),
+                      ol: ({ ...props }) => (
+                        <ol className="list-decimal pl-5 mb-2.5 space-y-1" {...props} />
+                      ),
+                      li: ({ ...props }) => <li className="text-slate-200" {...props} />,
+                      strong: ({ ...props }) => (
+                        <strong className="font-semibold text-amber-300" {...props} />
+                      ),
+                      blockquote: ({ ...props }) => (
+                        <blockquote
+                          className="border-l-4 border-indigo-500 bg-slate-900/70 pl-3 py-1.5 my-2.5 italic text-slate-300 rounded-r-lg"
+                          {...props}
+                        />
+                      ),
+                      table: ({ ...props }) => (
+                        <div className="overflow-x-auto my-3 rounded-lg border border-slate-700">
+                          <table className="w-full text-left text-xs border-collapse" {...props} />
+                        </div>
+                      ),
+                      thead: ({ ...props }) => (
+                        <thead className="bg-slate-900 text-indigo-300" {...props} />
+                      ),
+                      th: ({ ...props }) => (
+                        <th className="p-2 border-b border-slate-700 font-semibold" {...props} />
+                      ),
+                      td: ({ ...props }) => <td className="p-2 border-b border-slate-800" {...props} />,
+                      code: ({ className, children, ...props }) => {
+                        const isBlock = className?.includes("language-");
+                        return isBlock ? (
+                          <pre className="bg-slate-950 border border-slate-700/80 rounded-lg p-3 my-2.5 overflow-x-auto text-xs text-emerald-300 font-mono">
+                            <code className={className} {...props}>
+                              {children}
+                            </code>
+                          </pre>
+                        ) : (
+                          <code
+                            className="bg-slate-950 text-amber-300 px-1.5 py-0.5 rounded text-xs font-mono"
+                            {...props}
+                          >
+                            {children}
+                          </code>
+                        );
+                      },
+                    }}
+                  >
+                    {msg.text}
+                  </ReactMarkdown>
+                )}
               </div>
             ))}
             {aiLoading && (
