@@ -34,6 +34,12 @@ import {
   Play,
   Medal,
   UserCheck,
+  Sigma,
+  FileSpreadsheet,
+  Download,
+  Copy,
+  Check,
+  Code2,
 } from "lucide-react";
 
 const supabase = createClient(
@@ -113,7 +119,6 @@ const DEFAULT_COURSES = [
   "Τεχνητή Νοημοσύνη",
 ];
 
-// Υπολογισμός SHA-256 hash του PDF στον browser για αναγνώριση ίδιων αρχείων
 async function computeFileHash(file: File): Promise<string> {
   const buffer = await file.arrayBuffer();
   const hashBuffer = await crypto.subtle.digest("SHA-256", buffer);
@@ -121,13 +126,16 @@ async function computeFileHash(file: File): Promise<string> {
   return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// Εξαγωγή λέξεων-κλειδιών από όνομα αρχείου για εύρεση παρόμοιων σημειώσεων
 function extractKeywords(filename: string): string[] {
   return filename
     .toLowerCase()
     .replace(/\.pdf$/i, "")
     .split(/[\s_\-.,()0-9]+/)
-    .filter((w) => w.length >= 4 && !["notes", "lecture", "pdf", "simeioseis", "dialexi"].includes(w));
+    .filter(
+      (w) =>
+        w.length >= 4 &&
+        !["notes", "lecture", "pdf", "simeioseis", "dialexi", "ergasia"].includes(w)
+    );
 }
 
 export default function StudyBuddyApp() {
@@ -152,18 +160,25 @@ export default function StudyBuddyApp() {
   const [newCourseInput, setNewCourseInput] = useState("");
   const [showNewCourseBox, setShowNewCourseBox] = useState(false);
 
-  // PDF Upload State
-  const [file, setFile] = useState<File | null>(null);
+  // Multi-PDF Upload State
+  const [files, setFiles] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ current: number; total: number } | null>(
+    null
+  );
   const [uploadStatus, setUploadStatus] = useState<{ type: "ok" | "err" | ""; text: string }>({
     type: "",
     text: "",
   });
 
-  // AI Agent State
-  const [aiMessages, setAiMessages] = useState<{ role: "user" | "ai"; text: string }[]>([]);
+  // AI Agent & Copy/Export State
+  const [aiMessages, setAiMessages] = useState<
+    { role: "user" | "ai"; text: string; title?: string }[]
+  >([]);
   const [aiInput, setAiInput] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [copiedCodeBlock, setCopiedCodeBlock] = useState<string | null>(null);
 
   // Enriched Interactive Quiz & Battle State
   const [showQuizSetup, setShowQuizSetup] = useState(false);
@@ -193,11 +208,122 @@ export default function StudyBuddyApp() {
   const peerEndRef = useRef<HTMLDivElement>(null);
   const prevMsgCountRef = useRef<number>(0);
   const isChatOpenRef = useRef<boolean>(isChatOpen);
+  const messageRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   useEffect(() => {
     isChatOpenRef.current = isChatOpen;
     if (isChatOpen) setUnreadCount(0);
   }, [isChatOpen]);
+
+  // Εξαγωγή απάντησης σε καθαρό ακαδημαϊκό PDF (με KaTeX μαθηματικά & code blocks)
+  const exportMessageToPdf = (idx: number, docTitle?: string) => {
+    const el = messageRefs.current[idx];
+    if (!el) return;
+
+    const printWindow = window.open("", "_blank", "width=920,height=740");
+    if (!printWindow) return;
+
+    const cleanTitle = docTitle || `Σημειώσεις — ${courseName}`;
+    const katexCss = Array.from(document.querySelectorAll('link[rel="stylesheet"], style'))
+      .map((node) => node.outerHTML)
+      .join("\n");
+
+    printWindow.document.write(`
+      <!DOCTYPE html>
+      <html lang="el">
+      <head>
+        <meta charset="UTF-8" />
+        <title>${cleanTitle}</title>
+        ${katexCss}
+        <style>
+          body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            color: #0f172a;
+            background: #ffffff;
+            padding: 40px;
+            line-height: 1.65;
+            max-width: 840px;
+            margin: 0 auto;
+          }
+          .doc-header {
+            border-bottom: 2px solid #4f46e5;
+            padding-bottom: 12px;
+            margin-bottom: 24px;
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-end;
+          }
+          .doc-header h1 {
+            font-size: 20px;
+            margin: 0;
+            color: #1e1b4b;
+          }
+          .doc-meta {
+            font-size: 11px;
+            color: #64748b;
+          }
+          h1, h2, h3 { color: #1e293b !important; margin-top: 18px; }
+          p, li, td, th, span, div { color: #0f172a !important; }
+          strong { color: #312e81 !important; font-weight: 700; }
+          table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 12px; }
+          th, td { border: 1px solid #cbd5e1 !important; padding: 8px; text-align: left; }
+          th { background-color: #f1f5f9 !important; }
+          pre {
+            background-color: #f8fafc !important;
+            color: #0f172a !important;
+            border: 1px solid #cbd5e1 !important;
+            border-radius: 6px;
+            padding: 12px !important;
+            white-space: pre-wrap !important;
+            font-family: 'Consolas', 'Courier New', monospace !important;
+            font-size: 12px !important;
+          }
+          code {
+            background-color: #f1f5f9 !important;
+            color: #0f172a !important;
+            font-family: 'Consolas', 'Courier New', monospace !important;
+          }
+          button { display: none !important; }
+          blockquote {
+            border-left: 4px solid #4f46e5 !important;
+            background: #f8fafc !important;
+            padding: 8px 14px;
+            margin: 12px 0;
+          }
+          @media print {
+            body { padding: 18px; }
+          }
+        </style>
+      </head>
+      <body>
+        <div class="doc-header">
+          <div>
+            <h1>${cleanTitle}</h1>
+            <div class="doc-meta">Μάθημα: ${courseName} • Φοιτητής: ${
+      profile?.full_name || user?.email || ""
+    }</div>
+          </div>
+          <div class="doc-meta">StudyBuddy AI • ${new Date().toLocaleDateString("el-GR")}</div>
+        </div>
+        <div>${el.innerHTML}</div>
+        <script>
+          window.onload = function() {
+            setTimeout(function() {
+              window.print();
+            }, 350);
+          };
+        </script>
+      </body>
+      </html>
+    `);
+    printWindow.document.close();
+  };
+
+  const copyMarkdownText = (idx: number, text: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedIdx(idx);
+    setTimeout(() => setCopiedIdx(null), 2000);
+  };
 
   // 1. Έλεγχος ενεργής συνεδρίας
   useEffect(() => {
@@ -377,7 +503,7 @@ export default function StudyBuddyApp() {
     }
   }, [peerMessages.length, isChatOpen]);
 
-  // 3. Smart Peer & Squad Matching (Ίδιο μάθημα + ίδια ή παρόμοια αρχεία)
+  // 3. Smart Peer & Squad Matching
   useEffect(() => {
     if (!user) return;
     let isMounted = true;
@@ -400,7 +526,6 @@ export default function StudyBuddyApp() {
 
       if (!isMounted || !peersData) return;
 
-      // Φέρνουμε τα αρχεία των φοιτητών για το συγκεκριμένο μάθημα
       const { data: filesData } = await supabase
         .from("student_files")
         .select("user_id, course_name, file_name, file_hash")
@@ -432,7 +557,6 @@ export default function StudyBuddyApp() {
           };
         }
 
-        // Έλεγχος παρόμοιων αρχείων μέσω λέξεων-κλειδιών
         const similarFileMatch = peerFiles.find((f) =>
           extractKeywords(f.file_name).some((kw) => myKeywords.has(kw))
         );
@@ -461,7 +585,6 @@ export default function StudyBuddyApp() {
         };
       });
 
-      // Ταξινόμηση με βάση το υψηλότερο Match Score
       enrichedPeers.sort((a, b) => b.matchScore - a.matchScore);
       setOnlinePeers(enrichedPeers);
     };
@@ -514,101 +637,124 @@ export default function StudyBuddyApp() {
     };
   }, [user, courseName]);
 
-  // Έξυπνο Ανέβασμα PDF (Auto-Detect + File Hash για Smart Matching)
+  // Έξυπνο Μαζικό Ανέβασμα Πολλαπλών PDF (Auto-Detect + File Hash)
   const handlePdfUpload = async () => {
-    if (!file || !user) return;
+    if (files.length === 0 || !user) return;
     setUploading(true);
-    setUploadStatus({
-      type: "ok",
-      text: "Ανάλυση PDF & αυτόματος εντοπισμός μαθήματος...",
-    });
+    setUploadStatus({ type: "", text: "" });
 
-    let fileHash = "";
-    try {
-      fileHash = await computeFileHash(file);
-    } catch {
-      fileHash = `${file.name}_${file.size}`;
-    }
+    let successCount = 0;
+    let lastDetectedCourse = courseName;
+    const failedFiles: string[] = [];
 
-    const formData = new FormData();
-    formData.append("data", file);
-    formData.append("file_name", file.name);
-
-    try {
-      const res = await fetch(process.env.NEXT_PUBLIC_N8N_UPLOAD_URL!, {
-        method: "POST",
-        body: formData,
+    for (let i = 0; i < files.length; i++) {
+      const currentFile = files[i];
+      setUploadProgress({ current: i + 1, total: files.length });
+      setUploadStatus({
+        type: "ok",
+        text: `Ανάλυση (${i + 1}/${files.length}): «${currentFile.name}»...`,
       });
 
-      if (res.ok) {
-        let detectedCourse = courseName;
-        try {
-          const data = await res.json();
-          if (data?.course_name && typeof data.course_name === "string") {
-            detectedCourse = data.course_name.trim();
-          }
-        } catch {
-          // Fallback
-        }
-
-        // Καταχώρηση fingerprint στο student_files για ομαδοποίηση με συμφοιτητές
-        await supabase.from("student_files").upsert(
-          {
-            user_id: user.id,
-            course_name: detectedCourse,
-            file_name: file.name,
-            file_hash: fileHash,
-          },
-          { onConflict: "user_id,course_name,file_hash" }
-        );
-
-        setCoursesMap((prev) => {
-          const existing = prev[detectedCourse] || {
-            courseName: detectedCourse,
-            files: [],
-            chunkCount: 0,
-          };
-          const updatedFiles = existing.files.includes(file.name)
-            ? existing.files
-            : [...existing.files, file.name];
-          return {
-            ...prev,
-            [detectedCourse]: {
-              ...existing,
-              files: updatedFiles,
-              chunkCount: existing.chunkCount + 1,
-            },
-          };
-        });
-
-        setCourseName(detectedCourse);
-        setAiMessages([]);
-        setQuizQuestions([]);
-        setActiveBattleId(null);
-        setBattleShared(false);
-        setUploadStatus({
-          type: "ok",
-          text: `Εντοπίστηκε: «${detectedCourse}»! Το «${file.name}» προστέθηκε.`,
-        });
-        setFile(null);
-        setTimeout(fetchCourseLibrary, 2500);
-      } else {
-        setUploadStatus({
-          type: "err",
-          text: "Σφάλμα κατά το ανέβασμα. Έλεγξε το workflow στο n8n.",
-        });
+      let fileHash = "";
+      try {
+        fileHash = await computeFileHash(currentFile);
+      } catch {
+        fileHash = `${currentFile.name}_${currentFile.size}`;
       }
-    } catch {
+
+      const formData = new FormData();
+      formData.append("data", currentFile);
+      formData.append("file_name", currentFile.name);
+
+      try {
+        const res = await fetch(process.env.NEXT_PUBLIC_N8N_UPLOAD_URL!, {
+          method: "POST",
+          body: formData,
+        });
+
+        if (res.ok) {
+          let detectedCourse = courseName;
+          try {
+            const data = await res.json();
+            if (data?.course_name && typeof data.course_name === "string") {
+              detectedCourse = data.course_name.trim();
+            }
+          } catch {
+            // Fallback
+          }
+
+          await supabase.from("student_files").upsert(
+            {
+              user_id: user.id,
+              course_name: detectedCourse,
+              file_name: currentFile.name,
+              file_hash: fileHash,
+            },
+            { onConflict: "user_id,course_name,file_hash" }
+          );
+
+          setCoursesMap((prev) => {
+            const existing = prev[detectedCourse] || {
+              courseName: detectedCourse,
+              files: [],
+              chunkCount: 0,
+            };
+            const updatedFiles = existing.files.includes(currentFile.name)
+              ? existing.files
+              : [...existing.files, currentFile.name];
+            return {
+              ...prev,
+              [detectedCourse]: {
+                ...existing,
+                files: updatedFiles,
+                chunkCount: existing.chunkCount + 1,
+              },
+            };
+          });
+
+          lastDetectedCourse = detectedCourse;
+          successCount += 1;
+        } else {
+          failedFiles.push(currentFile.name);
+        }
+      } catch {
+        failedFiles.push(currentFile.name);
+      }
+    }
+
+    setUploadProgress(null);
+    setUploading(false);
+
+    if (successCount > 0) {
+      setCourseName(lastDetectedCourse);
+      setAiMessages([]);
+      setQuizQuestions([]);
+      setActiveBattleId(null);
+      setBattleShared(false);
+      setFiles([]);
+      setTimeout(fetchCourseLibrary, 2500);
+    }
+
+    if (failedFiles.length === 0) {
+      setUploadStatus({
+        type: "ok",
+        text: `Ολοκληρώθηκε! Ανέβηκαν επιτυχώς ${successCount} PDF αρχεία (τελευταίο μάθημα: «${lastDetectedCourse}»).`,
+      });
+    } else if (successCount > 0) {
       setUploadStatus({
         type: "err",
-        text: "Αποτυχία σύνδεσης. Τρέχει το n8n στη θύρα 5678;",
+        text: `Ανέβηκαν ${successCount}/${files.length} αρχεία. Απέτυχαν: ${failedFiles.join(", ")}`,
+      });
+    } else {
+      setUploadStatus({
+        type: "err",
+        text: "Αποτυχία σύνδεσης κατά το ανέβασμα. Έλεγξε ότι τρέχει το n8n.",
       });
     }
-    setUploading(false);
   };
 
   // Ερώτηση στον AI Agent
-  const sendAiMessage = async (customPrompt?: string) => {
+  const sendAiMessage = async (customPrompt?: string, docTitle?: string) => {
     const query = customPrompt || aiInput;
     if (!query.trim() || aiLoading) return;
 
@@ -616,7 +762,7 @@ export default function StudyBuddyApp() {
     setActiveBattleId(null);
     setBattleShared(false);
     setShowQuizSetup(false);
-    setAiMessages((prev) => [...prev, { role: "user", text: query }]);
+    setAiMessages((prev) => [...prev, { role: "user", text: docTitle || query }]);
     if (!customPrompt) setAiInput("");
 
     const courseData = coursesMap[courseName];
@@ -646,7 +792,11 @@ export default function StudyBuddyApp() {
       const data = await res.json();
       setAiMessages((prev) => [
         ...prev,
-        { role: "ai", text: data.reply || "Δεν ελήφθη απάντηση από τον Agent." },
+        {
+          role: "ai",
+          text: data.reply || "Δεν ελήφθη απάντηση από τον Agent.",
+          title: docTitle || `Σημειώσεις — ${courseName}`,
+        },
       ]);
     } catch {
       setAiMessages((prev) => [
@@ -881,7 +1031,7 @@ ${difficultyGuide}
         )
         .join("\n\n");
 
-    sendAiMessage(summaryPrompt);
+    sendAiMessage(summaryPrompt, `Ανάλυση Λαθών Quiz — ${courseName}`);
   };
 
   const sendPeerMessage = async () => {
@@ -921,7 +1071,6 @@ ${difficultyGuide}
     }
   };
 
-  // Υπολογισμός Leaderboard ανά battleId
   const battleScoresMap: Record<string, BattleScorePayload[]> = {};
   peerMessages.forEach((m) => {
     if (m.message.startsWith(SCORE_PREFIX)) {
@@ -1076,7 +1225,6 @@ ${difficultyGuide}
     chunkCount: 0,
   };
 
-  // Φιλτράρισμα συμφοιτητών (όλοι στο μάθημα vs μόνο όσοι έχουν ίδιο/παρόμοιο αρχείο)
   const displayedPeers = onlySimilarPeers
     ? onlinePeers.filter((p) => p.id === user.id || p.matchScore >= 80)
     : onlinePeers;
@@ -1134,41 +1282,99 @@ ${difficultyGuide}
       <main className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6 mt-6">
         {/* Αριστερή Στήλη */}
         <aside className="lg:col-span-4 space-y-5">
-          {/* Section 1: Έξυπνο Ανέβασμα PDF (Auto-Detect) */}
+          {/* Section 1: Έξυπνο Μαζικό Ανέβασμα PDF (Auto-Detect) */}
           <section className="bg-slate-900 border border-indigo-500/40 rounded-xl p-4 space-y-3 shadow-md">
             <div className="flex items-center justify-between">
               <h2 className="font-semibold flex items-center gap-2 text-indigo-300 text-sm">
                 <Sparkles className="w-4 h-4 text-amber-400" /> Έξυπνο Ανέβασμα PDF
               </h2>
               <span className="text-[10px] bg-indigo-950 text-indigo-300 border border-indigo-500/30 px-2 py-0.5 rounded-full">
-                Auto-Detect
+                Multi-PDF • Auto-Detect
               </span>
             </div>
 
             <p className="text-[11px] text-slate-400">
-              Ανέβασε PDF σημειώσεων: εντοπίζεται αυτόματα το μάθημα και σε συνδέει με συμφοιτητές
-              που έχουν το ίδιο ή παρόμοιο αρχείο.
+              Επίλεξε ένα ή πολλά PDF μαζί: εντοπίζεται αυτόματα το μάθημα για κάθε αρχείο και
+              ταξινομούνται στη βιβλιοθήκη σου.
             </p>
 
             <label className="flex flex-col items-center justify-center border border-dashed border-slate-700 hover:border-indigo-500 rounded-lg p-3.5 cursor-pointer transition bg-slate-950/50">
               <Upload className="w-5 h-5 text-indigo-400 mb-1" />
-              <span className="text-xs text-slate-200 text-center truncate max-w-full">
-                {file ? file.name : "Επίλεξε PDF σημειώσεων..."}
+              <span className="text-xs text-slate-200 text-center">
+                {files.length > 0
+                  ? `Επιλέχθηκαν ${files.length} αρχεία PDF`
+                  : "Επίλεξε ένα ή πολλά PDF σημειώσεων..."}
               </span>
               <input
                 type="file"
                 accept=".pdf"
-                onChange={(e) => setFile(e.target.files?.[0] || null)}
+                multiple
+                onChange={(e) => {
+                  const selected = Array.from(e.target.files || []);
+                  if (selected.length > 0) {
+                    setFiles((prev) => {
+                      const existingNames = new Set(prev.map((f) => f.name));
+                      const uniqueNew = selected.filter((f) => !existingNames.has(f.name));
+                      return [...prev, ...uniqueNew];
+                    });
+                  }
+                  e.target.value = "";
+                }}
                 className="hidden"
               />
             </label>
 
+            {/* Λίστα επιλεγμένων αρχείων πριν το ανέβασμα */}
+            {files.length > 0 && (
+              <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2 space-y-1 max-h-32 overflow-y-auto">
+                <div className="flex items-center justify-between px-1 pb-1 border-b border-slate-800/80">
+                  <span className="text-[10px] text-slate-400 font-semibold">
+                    Ουρά προς ανέβασμα ({files.length})
+                  </span>
+                  {!uploading && (
+                    <button
+                      type="button"
+                      onClick={() => setFiles([])}
+                      className="text-[10px] text-red-400 hover:text-red-300 cursor-pointer"
+                    >
+                      Καθαρισμός
+                    </button>
+                  )}
+                </div>
+                {files.map((f, idx) => (
+                  <div
+                    key={`${f.name}-${idx}`}
+                    className="flex items-center justify-between gap-2 text-xs text-slate-300 bg-slate-900 px-2 py-1 rounded"
+                  >
+                    <div className="flex items-center gap-1.5 truncate">
+                      <FileText className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span className="truncate">{f.name}</span>
+                    </div>
+                    {!uploading && (
+                      <button
+                        type="button"
+                        onClick={() => setFiles((prev) => prev.filter((_, i) => i !== idx))}
+                        className="text-slate-500 hover:text-red-400 shrink-0 cursor-pointer"
+                        title="Αφαίρεση"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
             <button
               onClick={handlePdfUpload}
-              disabled={!file || uploading}
+              disabled={files.length === 0 || uploading}
               className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 py-2 rounded-lg text-xs font-semibold transition cursor-pointer"
             >
-              {uploading ? "Αναγνώριση & Ευρετηρίαση..." : "Ανέβασμα & Αυτόματη Κατηγοριοποίηση"}
+              {uploading && uploadProgress
+                ? `Ανέβασμα ${uploadProgress.current} από ${uploadProgress.total}...`
+                : files.length > 1
+                ? `Ανέβασμα ${files.length} PDF & Αυτόματη Κατηγοριοποίηση`
+                : "Ανέβασμα & Αυτόματη Κατηγοριοποίηση"}
             </button>
 
             {uploadStatus.text && (
@@ -1274,37 +1480,79 @@ ${difficultyGuide}
           </section>
         </aside>
 
-        {/* Κεντρικός Χώρος Μελέτης */}
-        <section className="lg:col-span-8 bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col h-[80vh]">
+        {/* Κεντρικός Χώρος Μελέτης & Παραγωγής Υλικού Εργασιών */}
+        <section className="lg:col-span-8 bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col h-[82vh]">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-slate-800">
             <div>
               <h2 className="font-semibold text-base text-indigo-300">
-                Χώρος Μελέτης — {courseName}
+                Χώρος Μελέτης & Εργασιών — {courseName}
               </h2>
               <p className="text-xs text-slate-400">
-                Ο AI Tutor αντλεί απαντήσεις συνδυάζοντας όλα τα PDF του μαθήματος
+                Σημειώσεις, τυπολόγια, κώδικας copy-paste & εξαγωγή σε PDF
               </p>
             </div>
 
-            <div className="flex flex-wrap gap-2">
+            {/* Μπάρα Εργαλείων Παραγωγής Υλικού */}
+            <div className="flex flex-wrap gap-1.5">
               <button
                 onClick={() =>
                   sendAiMessage(
-                    "Φτιάξε μια αναλυτική και δομημένη περίληψη με ενότητες και bullet points από όλα τα διαθέσιμα PDF του μαθήματος."
+                    "Φτιάξε μια αναλυτική και δομημένη περίληψη με ενότητες και bullet points από όλα τα διαθέσιμα PDF του μαθήματος.",
+                    `Περίληψη Ύλης — ${courseName}`
                   )
                 }
                 disabled={aiLoading || quizLoading}
-                className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
+                className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
               >
-                <Sparkles className="w-3.5 h-3.5 text-amber-400" /> Περίληψη Ύλης
+                <Sparkles className="w-3.5 h-3.5 text-amber-400" /> Περίληψη
               </button>
+
+              <button
+                onClick={() =>
+                  sendAiMessage(
+                    `Δημιούργησε ένα πλήρες, οργανωμένο ΤΥΠΟΛΟΓΙΟ (Formula & Reference Sheet) για το μάθημα "${courseName}" με βάση τις σημειώσεις. Ομαδοποίησε τους τύπους ανά ενότητα, γράψε κάθε τύπο καθαρά σε LaTeX ($$...$$), εξήγησε αναλυτικά όλες τις μεταβλητές/σύμβολα, τις μονάδες μέτρησης και τις συνθήκες εφαρμογής τους.`,
+                    `Τυπολόγιο — ${courseName}`
+                  )
+                }
+                disabled={aiLoading || quizLoading}
+                className="flex items-center gap-1.5 bg-indigo-600/20 hover:bg-indigo-600/40 disabled:opacity-50 text-indigo-200 border border-indigo-500/40 px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
+              >
+                <Sigma className="w-3.5 h-3.5 text-indigo-400" /> Τυπολόγιο
+              </button>
+
+              <button
+                onClick={() =>
+                  sendAiMessage(
+                    `Ετοίμασε ολοκληρωμένο ΑΚΑΔΗΜΑΪΚΟ ΥΛΙΚΟ & ΣΗΜΕΙΩΣΕΙΣ ΓΙΑ ΕΡΓΑΣΙΑ πάνω στο μάθημα "${courseName}". Συμπεριέλαβε: 1) Εισαγωγή & Θεωρητικό Πλαίσιο, 2) Αναλυτική Μεθοδολογία & Βασικές Έννοιες, 3) Συγκριτικό Πίνακα Μεθόδων/Τεχνικών (Πλεονεκτήματα, Μειονεκτήματα, Εφαρμογές), 4) Παραδείγματα Υλοποίησης / Κώδικα / Τύπους, και 5) Αναφορά στα αρχεία πηγής των σημειώσεων.`,
+                    `Υλικό Εργασίας — ${courseName}`
+                  )
+                }
+                disabled={aiLoading || quizLoading}
+                className="flex items-center gap-1.5 bg-purple-600/20 hover:bg-purple-600/40 disabled:opacity-50 text-purple-200 border border-purple-500/40 px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-purple-400" /> Υλικό Εργασίας
+              </button>
+
+              <button
+                onClick={() =>
+                  sendAiMessage(
+                    `Γράψε πλήρη, αυτοτελή, καθαρό και 100% έτοιμο για copy-paste κώδικα (συμπεριλαμβανομένων όλων των imports/headers, βοηθητικών συναρτήσεων, παραδείγματος εκτέλεσης main με sample input/output και σχολίων, χωρίς κανένα TODO ή placeholder) για τις βασικές υλοποιήσεις και αλγορίθμους του μαθήματος "${courseName}".`,
+                    `Κώδικας & Υλοποίηση — ${courseName}`
+                  )
+                }
+                disabled={aiLoading || quizLoading}
+                className="flex items-center gap-1.5 bg-cyan-600/20 hover:bg-cyan-600/40 disabled:opacity-50 text-cyan-200 border border-cyan-500/40 px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
+              >
+                <Code2 className="w-3.5 h-3.5 text-cyan-400" /> Κώδικας
+              </button>
+
               <button
                 onClick={() => setShowQuizSetup(!showQuizSetup)}
                 disabled={aiLoading || quizLoading}
-                className="flex items-center gap-1.5 bg-emerald-600/20 hover:bg-emerald-600/40 disabled:opacity-50 text-emerald-300 border border-emerald-500/40 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
+                className="flex items-center gap-1.5 bg-emerald-600/20 hover:bg-emerald-600/40 disabled:opacity-50 text-emerald-300 border border-emerald-500/40 px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
               >
                 <CheckSquare className="w-3.5 h-3.5 text-emerald-400" />
-                {quizLoading ? "Σύνταξη Quiz..." : "Διαδραστικό Quiz"}
+                {quizLoading ? "Σύνταξη..." : "Quiz"}
               </button>
             </div>
           </div>
@@ -1379,6 +1627,7 @@ ${difficultyGuide}
           )}
 
           <div className="flex-1 overflow-y-auto py-4 space-y-4 pr-2">
+            {/* Διαδραστικό Quiz & Battle */}
             {quizQuestions.length > 0 && (
               <div className="bg-slate-950/90 border border-emerald-500/40 rounded-2xl p-5 space-y-5 shadow-lg">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
@@ -1633,19 +1882,22 @@ ${difficultyGuide}
               </div>
             )}
 
+            {/* Empty State */}
             {aiMessages.length === 0 && quizQuestions.length === 0 && !quizLoading && (
-              <div className="text-center text-slate-400 text-sm mt-16 max-w-md mx-auto space-y-2">
+              <div className="text-center text-slate-400 text-sm mt-14 max-w-lg mx-auto space-y-2.5">
                 <BookOpen className="w-10 h-10 text-indigo-400/50 mx-auto mb-2" />
                 <p className="font-medium text-slate-200">
-                  Έτοιμοι για διάβασμα στο μάθημα «{courseName}»
+                  Έτοιμοι για μελέτη, κώδικα & εργασίες στο μάθημα «{courseName}»
                 </p>
-                <p className="text-xs text-slate-500">
-                  Πάτα «Περίληψη Ύλης», φτιάξε «Διαδραστικό Quiz» ή δες στο Study Room ποιοι
-                  συμφοιτητές έχουν ανεβάσει τα ίδια αρχεία!
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Χρησιμοποίησε τα εργαλεία πάνω δεξιά για **Περίληψη**, **Τυπολόγιο**, **Υλικό
+                  Εργασίας**, **Κώδικα** (έτοιμο για copy-paste) ή **Quiz**, και κατέβασε
+                  οποιοδήποτε αποτέλεσμα σε **PDF**!
                 </p>
               </div>
             )}
 
+            {/* Μηνύματα AI Tutor με Κουμπιά Εξαγωγής PDF, Αντιγραφής & Production Code Blocks */}
             {aiMessages.map((msg, idx) => (
               <div
                 key={idx}
@@ -1658,72 +1910,169 @@ ${difficultyGuide}
                 {msg.role === "user" ? (
                   msg.text
                 ) : (
-                  <ReactMarkdown
-                    remarkPlugins={[remarkMath, remarkGfm]}
-                    rehypePlugins={[rehypeKatex]}
-                    components={{
-                      h1: ({ ...props }) => (
-                        <h1
-                          className="text-lg font-bold text-indigo-300 mt-3 mb-2 border-b border-slate-700 pb-1"
-                          {...props}
-                        />
-                      ),
-                      h2: ({ ...props }) => (
-                        <h2 className="text-base font-bold text-indigo-300 mt-3 mb-1.5" {...props} />
-                      ),
-                      h3: ({ ...props }) => (
-                        <h3 className="text-sm font-semibold text-emerald-300 mt-2.5 mb-1" {...props} />
-                      ),
-                      p: ({ ...props }) => <p className="mb-2.5 last:mb-0" {...props} />,
-                      ul: ({ ...props }) => (
-                        <ul className="list-disc pl-5 mb-2.5 space-y-1" {...props} />
-                      ),
-                      ol: ({ ...props }) => (
-                        <ol className="list-decimal pl-5 mb-2.5 space-y-1" {...props} />
-                      ),
-                      li: ({ ...props }) => <li className="text-slate-200" {...props} />,
-                      strong: ({ ...props }) => (
-                        <strong className="font-semibold text-amber-300" {...props} />
-                      ),
-                      blockquote: ({ ...props }) => (
-                        <blockquote
-                          className="border-l-4 border-indigo-500 bg-slate-900/70 pl-3 py-1.5 my-2.5 italic text-slate-300 rounded-r-lg"
-                          {...props}
-                        />
-                      ),
-                      table: ({ ...props }) => (
-                        <div className="overflow-x-auto my-3 rounded-lg border border-slate-700">
-                          <table className="w-full text-left text-xs border-collapse" {...props} />
-                        </div>
-                      ),
-                      thead: ({ ...props }) => (
-                        <thead className="bg-slate-900 text-indigo-300" {...props} />
-                      ),
-                      th: ({ ...props }) => (
-                        <th className="p-2 border-b border-slate-700 font-semibold" {...props} />
-                      ),
-                      td: ({ ...props }) => <td className="p-2 border-b border-slate-800" {...props} />,
-                      code: ({ className, children, ...props }) => {
-                        const isBlock = className?.includes("language-");
-                        return isBlock ? (
-                          <pre className="bg-slate-950 border border-slate-700/80 rounded-lg p-3 my-2.5 overflow-x-auto text-xs text-emerald-300 font-mono">
-                            <code className={className} {...props}>
-                              {children}
-                            </code>
-                          </pre>
-                        ) : (
-                          <code
-                            className="bg-slate-950 text-amber-300 px-1.5 py-0.5 rounded text-xs font-mono"
-                            {...props}
-                          >
-                            {children}
-                          </code>
-                        );
-                      },
-                    }}
-                  >
-                    {msg.text}
-                  </ReactMarkdown>
+                  <div>
+                    <div className="flex items-center justify-between gap-2 pb-2.5 mb-3 border-b border-slate-700/70">
+                      <span className="text-[11px] font-semibold text-indigo-300 flex items-center gap-1.5">
+                        <FileText className="w-3.5 h-3.5" />
+                        {msg.title || `Σημειώσεις — ${courseName}`}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => copyMarkdownText(idx, msg.text)}
+                          className="flex items-center gap-1 text-[11px] bg-slate-900 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2.5 py-1 rounded-md transition cursor-pointer"
+                          title="Αντιγραφή ολόκληρης της απάντησης"
+                        >
+                          {copiedIdx === idx ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-400" /> Αντιγράφηκε
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" /> Αντιγραφή
+                            </>
+                          )}
+                        </button>
+                        <button
+                          onClick={() => exportMessageToPdf(idx, msg.title)}
+                          className="flex items-center gap-1 text-[11px] bg-indigo-600 hover:bg-indigo-500 text-white px-2.5 py-1 rounded-md font-medium transition cursor-pointer"
+                          title="Αποθήκευση ως PDF"
+                        >
+                          <Download className="w-3 h-3" /> Λήψη PDF
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      ref={(el) => {
+                        messageRefs.current[idx] = el;
+                      }}
+                    >
+                      <ReactMarkdown
+                        remarkPlugins={[remarkMath, remarkGfm]}
+                        rehypePlugins={[rehypeKatex]}
+                        components={{
+                          h1: ({ ...props }) => (
+                            <h1
+                              className="text-lg font-bold text-indigo-300 mt-4 mb-2 border-b border-slate-700 pb-1"
+                              {...props}
+                            />
+                          ),
+                          h2: ({ ...props }) => (
+                            <h2
+                              className="text-base font-bold text-indigo-300 mt-3.5 mb-1.5"
+                              {...props}
+                            />
+                          ),
+                          h3: ({ ...props }) => (
+                            <h3
+                              className="text-sm font-semibold text-emerald-300 mt-3 mb-1"
+                              {...props}
+                            />
+                          ),
+                          p: ({ ...props }) => (
+                            <p className="mb-2.5 last:mb-0 leading-relaxed" {...props} />
+                          ),
+                          ul: ({ ...props }) => (
+                            <ul className="list-disc pl-5 mb-2.5 space-y-1" {...props} />
+                          ),
+                          ol: ({ ...props }) => (
+                            <ol className="list-decimal pl-5 mb-2.5 space-y-1" {...props} />
+                          ),
+                          li: ({ ...props }) => <li className="text-slate-200" {...props} />,
+                          strong: ({ ...props }) => (
+                            <strong className="font-semibold text-amber-300" {...props} />
+                          ),
+                          blockquote: ({ ...props }) => (
+                            <blockquote
+                              className="border-l-4 border-indigo-500 bg-slate-900/70 pl-3 py-1.5 my-2.5 italic text-slate-300 rounded-r-lg"
+                              {...props}
+                            />
+                          ),
+                          table: ({ ...props }) => (
+                            <div className="overflow-x-auto my-3 rounded-lg border border-slate-700">
+                              <table
+                                className="w-full text-left text-xs border-collapse"
+                                {...props}
+                              />
+                            </div>
+                          ),
+                          thead: ({ ...props }) => (
+                            <thead className="bg-slate-900 text-indigo-300" {...props} />
+                          ),
+                          th: ({ ...props }) => (
+                            <th
+                              className="p-2 border-b border-slate-700 font-semibold"
+                              {...props}
+                            />
+                          ),
+                          td: ({ ...props }) => (
+                            <td className="p-2 border-b border-slate-800" {...props} />
+                          ),
+                          pre: ({ children }) => <>{children}</>,
+                          code: ({ className, children, ...props }) => {
+                            const codeString = String(children).replace(/\n$/, "");
+                            const langMatch = /language-(\w+)/.exec(className || "");
+                            const isMultiline =
+                              Boolean(langMatch) || codeString.includes("\n");
+
+                            if (isMultiline) {
+                              const langLabel = langMatch ? langMatch[1].toUpperCase() : "CODE";
+                              const isThisCopied = copiedCodeBlock === codeString;
+
+                              return (
+                                <div className="my-3.5 rounded-xl overflow-hidden border border-slate-700 bg-[#0a0f1d] shadow-lg">
+                                  <div className="flex items-center justify-between px-3.5 py-2 bg-slate-900 border-b border-slate-800 text-[11px]">
+                                    <span className="font-mono font-bold tracking-wider text-cyan-400">
+                                      {langLabel}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        navigator.clipboard.writeText(codeString);
+                                        setCopiedCodeBlock(codeString);
+                                        setTimeout(() => setCopiedCodeBlock(null), 2000);
+                                      }}
+                                      className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                                        isThisCopied
+                                          ? "bg-emerald-600/30 text-emerald-300 border border-emerald-500/40"
+                                          : "bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+                                      }`}
+                                    >
+                                      {isThisCopied ? (
+                                        <>
+                                          <Check className="w-3.5 h-3.5 text-emerald-400" /> Copied!
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3.5 h-3.5" /> Copy Code
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                  <pre className="p-4 overflow-x-auto text-[13px] leading-6 text-slate-100 font-mono whitespace-pre select-all">
+                                    <code className={className} {...props}>
+                                      {codeString}
+                                    </code>
+                                  </pre>
+                                </div>
+                              );
+                            }
+
+                            return (
+                              <code
+                                className="bg-slate-950 border border-slate-800 text-amber-300 px-1.5 py-0.5 rounded text-xs font-mono"
+                                {...props}
+                              >
+                                {children}
+                              </code>
+                            );
+                          },
+                        }}
+                      >
+                        {msg.text}
+                      </ReactMarkdown>
+                    </div>
+                  </div>
                 )}
               </div>
             ))}
@@ -1732,7 +2081,7 @@ ${difficultyGuide}
               <p className="text-xs text-indigo-400 animate-pulse">
                 {quizLoading
                   ? `Σύνταξη ${quizCount} ουσιαστικών ερωτήσεων (${quizDifficulty}) από τις σημειώσεις σου...`
-                  : "Μελέτη & σύνθεση απάντησης από τα PDF του μαθήματος..."}
+                  : "Σύνθεση υλικού, κώδικα & σημειώσεων από τα PDF του μαθήματος..."}
               </p>
             )}
             <div ref={aiEndRef} />
@@ -1743,7 +2092,7 @@ ${difficultyGuide}
               value={aiInput}
               onChange={(e) => setAiInput(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && sendAiMessage()}
-              placeholder={`Ρώτησε οτιδήποτε για το μάθημα «${courseName}»...`}
+              placeholder={`Ζήτα κώδικα, σημειώσεις, τύπους ή βοήθεια εργασίας στο «${courseName}»...`}
               className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3.5 py-2.5 text-sm focus:outline-none focus:border-indigo-500"
             />
             <button
@@ -1792,7 +2141,6 @@ ${difficultyGuide}
                 </button>
               </div>
 
-              {/* Λίστα Online Συμφοιτητών με Match Score & Κοινά Αρχεία */}
               {displayedPeers.length > 0 && (
                 <div className="flex flex-col gap-1 mt-2 max-h-24 overflow-y-auto pr-1">
                   {displayedPeers.map((peer) => {
