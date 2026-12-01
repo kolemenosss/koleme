@@ -30,6 +30,9 @@ import {
   Lightbulb,
   SlidersHorizontal,
   BrainCircuit,
+  Swords,
+  Play,
+  Medal,
 } from "lucide-react";
 
 const supabase = createClient(
@@ -70,6 +73,24 @@ interface QuizQuestion {
   hint?: string;
   explanation: string;
 }
+
+interface BattlePayload {
+  battleId: string;
+  creator: string;
+  difficulty: string;
+  questions: QuizQuestion[];
+}
+
+interface BattleScorePayload {
+  battleId: string;
+  player: string;
+  score: number;
+  total: number;
+  percentage: number;
+}
+
+const BATTLE_PREFIX = "__QUIZ_BATTLE__:";
+const SCORE_PREFIX = "__QUIZ_SCORE__:";
 
 const DEFAULT_COURSES = [
   "Αντικειμενοστρεφής Προγραμματισμός",
@@ -113,7 +134,7 @@ export default function StudyBuddyApp() {
   const [aiInput, setAiInput] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
 
-  // Enriched Interactive Quiz State
+  // Enriched Interactive Quiz & Battle State
   const [showQuizSetup, setShowQuizSetup] = useState(false);
   const [quizDifficulty, setQuizDifficulty] = useState<"Βασικό" | "Εξεταστικής" | "Προχωρημένο">(
     "Εξεταστικής"
@@ -125,6 +146,8 @@ export default function StudyBuddyApp() {
   const [selectedAnswers, setSelectedAnswers] = useState<Record<number, number>>({});
   const [revealedHints, setRevealedHints] = useState<Record<number, boolean>>({});
   const [quizSubmitted, setQuizSubmitted] = useState(false);
+  const [activeBattleId, setActiveBattleId] = useState<string | null>(null);
+  const [battleShared, setBattleShared] = useState(false);
 
   // Floating Pop-up Study Room State
   const [isChatOpen, setIsChatOpen] = useState(false);
@@ -144,7 +167,7 @@ export default function StudyBuddyApp() {
     if (isChatOpen) setUnreadCount(0);
   }, [isChatOpen]);
 
-  // 1. Έλεγχος ενεργής συνεδρίας (Auth Session)
+  // 1. Έλεγχος ενεργής συνεδρίας
   useEffect(() => {
     const initAuth = async () => {
       const {
@@ -200,12 +223,11 @@ export default function StudyBuddyApp() {
     }
   };
 
-  // 2. Φόρτωση όλων των Μαθημάτων & ανεβασμένων PDFs από τη βάση (documents)
+  // 2. Φόρτωση Μαθημάτων & PDFs
   const fetchCourseLibrary = async () => {
     const { data, error } = await supabase.from("documents").select("metadata").limit(1000);
 
     const map: Record<string, CourseMaterial> = {};
-
     DEFAULT_COURSES.forEach((c) => {
       map[c] = { courseName: c, files: [], chunkCount: 0 };
     });
@@ -254,6 +276,8 @@ export default function StudyBuddyApp() {
     setShowNewCourseBox(false);
     setAiMessages([]);
     setQuizQuestions([]);
+    setActiveBattleId(null);
+    setBattleShared(false);
     setShowQuizSetup(false);
     setUnreadCount(0);
     prevMsgCountRef.current = 0;
@@ -264,6 +288,8 @@ export default function StudyBuddyApp() {
     setCourseName(selected);
     setAiMessages([]);
     setQuizQuestions([]);
+    setActiveBattleId(null);
+    setBattleShared(false);
     setShowQuizSetup(false);
     setSelectedAnswers({});
     setRevealedHints({});
@@ -272,7 +298,6 @@ export default function StudyBuddyApp() {
     prevMsgCountRef.current = 0;
   };
 
-  // Χειρισμός Σύνδεσης / Εγγραφής
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
@@ -310,7 +335,6 @@ export default function StudyBuddyApp() {
     setPeerMessages([]);
   };
 
-  // Auto-scroll
   useEffect(() => {
     aiEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [aiMessages, aiLoading, quizQuestions]);
@@ -321,7 +345,7 @@ export default function StudyBuddyApp() {
     }
   }, [peerMessages.length, isChatOpen]);
 
-  // 3. Peer Matching & Online Presence Heartbeat (κάθε 10 δευτερόλεπτα)
+  // 3. Online Presence
   useEffect(() => {
     if (!user) return;
     let isMounted = true;
@@ -356,7 +380,7 @@ export default function StudyBuddyApp() {
     };
   }, [user, courseName]);
 
-  // 4. Συγχρονισμός Pop-up Live Study Room (HTTPS Polling κάθε 2 δευτερόλεπτα)
+  // 4. Συγχρονισμός Study Room & Quiz Battle Messages
   useEffect(() => {
     if (!user) return;
     let isMounted = true;
@@ -395,15 +419,17 @@ export default function StudyBuddyApp() {
     };
   }, [user, courseName]);
 
-  // Ανέβασμα PDF στο n8n
+  // Έξυπνο Ανέβασμα PDF (Auto-Detect)
   const handlePdfUpload = async () => {
     if (!file) return;
     setUploading(true);
-    setUploadStatus({ type: "ok", text: "Επεξεργασία & ευρετηρίαση PDF..." });
+    setUploadStatus({
+      type: "ok",
+      text: "Ανάλυση PDF & αυτόματος εντοπισμός μαθήματος...",
+    });
 
     const formData = new FormData();
     formData.append("data", file);
-    formData.append("course_name", courseName);
     formData.append("file_name", file.name);
 
     try {
@@ -411,24 +437,45 @@ export default function StudyBuddyApp() {
         method: "POST",
         body: formData,
       });
+
       if (res.ok) {
-        setUploadStatus({
-          type: "ok",
-          text: `Το «${file.name}» προστέθηκε στο μάθημα!`,
-        });
+        let detectedCourse = courseName;
+        try {
+          const data = await res.json();
+          if (data?.course_name && typeof data.course_name === "string") {
+            detectedCourse = data.course_name.trim();
+          }
+        } catch {
+          // Fallback
+        }
+
         setCoursesMap((prev) => {
-          const existing = prev[courseName] || { courseName, files: [], chunkCount: 0 };
+          const existing = prev[detectedCourse] || {
+            courseName: detectedCourse,
+            files: [],
+            chunkCount: 0,
+          };
           const updatedFiles = existing.files.includes(file.name)
             ? existing.files
             : [...existing.files, file.name];
           return {
             ...prev,
-            [courseName]: {
+            [detectedCourse]: {
               ...existing,
               files: updatedFiles,
               chunkCount: existing.chunkCount + 1,
             },
           };
+        });
+
+        setCourseName(detectedCourse);
+        setAiMessages([]);
+        setQuizQuestions([]);
+        setActiveBattleId(null);
+        setBattleShared(false);
+        setUploadStatus({
+          type: "ok",
+          text: `Εντοπίστηκε: «${detectedCourse}»! Το «${file.name}» προστέθηκε.`,
         });
         setFile(null);
         setTimeout(fetchCourseLibrary, 2500);
@@ -447,12 +494,14 @@ export default function StudyBuddyApp() {
     setUploading(false);
   };
 
-  // Ερώτηση στον StudyBuddy AI Agent
+  // Ερώτηση στον AI Agent
   const sendAiMessage = async (customPrompt?: string) => {
     const query = customPrompt || aiInput;
     if (!query.trim() || aiLoading) return;
 
     setQuizQuestions([]);
+    setActiveBattleId(null);
+    setBattleShared(false);
     setShowQuizSetup(false);
     setAiMessages((prev) => [...prev, { role: "user", text: query }]);
     if (!customPrompt) setAiInput("");
@@ -463,7 +512,7 @@ export default function StudyBuddyApp() {
         ...prev,
         {
           role: "ai",
-          text: `Δεν υπάρχει ακόμα ανεβασμένο υλικό (PDF) για το μάθημα **«${courseName}»**. Ανέβασε πρώτα ένα PDF από το μενού αριστερά για να μπορώ να απαντήσω πάνω στην ύλη του.`,
+          text: `Δεν υπάρχει ακόμα ανεβασμένο υλικό (PDF) για το μάθημα **«${courseName}»**. Ανέβασε πρώτα ένα PDF από το μενού αριστερά.`,
         },
       ]);
       return;
@@ -495,7 +544,7 @@ export default function StudyBuddyApp() {
     setAiLoading(false);
   };
 
-  // Δημιουργία Εμπλουτισμένου Διαδραστικού Quiz
+  // Δημιουργία Διαδραστικού Quiz
   const generateInteractiveQuiz = async () => {
     if (quizLoading || aiLoading) return;
 
@@ -518,6 +567,8 @@ export default function StudyBuddyApp() {
     setSelectedAnswers({});
     setRevealedHints({});
     setQuizSubmitted(false);
+    setActiveBattleId(null);
+    setBattleShared(false);
 
     const focusInstruction = quizTopicFocus.trim()
       ? `Εστίασε ΚΥΡΙΩΣ στη θεματική ενότητα: "${quizTopicFocus.trim()}".`
@@ -534,11 +585,11 @@ export default function StudyBuddyApp() {
 ${focusInstruction}
 ${difficultyGuide}
 
-ΑΥΣΤΗΡΟΙ ΚΑΝΟΝΕΣ (ΜΗΝ ΤΟΥΣ ΠΑΡΑΒΕΙΣ):
+ΑΥΣΤΗΡΟΙ ΚΑΝΟΝΕΣ:
 1. ΑΠΑΓΟΡΕΥΟΝΤΑΙ ΑΥΣΤΗΡΑ ερωτήσεις για οργανωτικά, διοικητικά ή τυπικά στοιχεία του PDF (όπως ημερομηνίες παράδοσης εργασιών, εξάμηνα, ονόματα καθηγητών, αίθουσες, βαθμολόγηση μαθήματος, κωδικούς, βιβλιογραφία, πίνακα περιεχομένων ή αριθμούς σελίδων).
 2. Κάθε ερώτηση πρέπει να εξετάζει ουσιαστική γνώση: μηχανισμούς λειτουργίας, αλγορίθμους, μαθηματικούς τύπους, φυσικούς νόμους, πλεονεκτήματα/μειονεκτήματα μεθόδων ή πρακτικά σενάρια εφαρμογής.
-3. Οι 4 επιλογές (options) πρέπει να είναι επιστημονικά εύλογες, ισοδύναμου μήκους και να μην έχουν προφανείς γελοίες παγίδες.
-4. Χρησιμοποίησε LaTeX ($...$) όπου υπάρχουν μαθηματικές εκφράσεις, μεταβλητές, σύμβολα ή τύποι.
+3. Οι 4 επιλογές πρέπει να είναι επιστημονικά εύλογες και ισοδύναμου μήκους.
+4. Χρησιμοποίησε LaTeX ($...$) όπου υπάρχουν μαθηματικές εκφράσεις, μεταβλητές ή τύποι.
 
 Επίστρεψε ΜΟΝΟ ένα έγκυρο JSON array (χωρίς εισαγωγικό κείμενο ή σχόλια) με ακριβώς ${quizCount} αντικείμενα αυτής της δομής:
 [
@@ -548,8 +599,8 @@ ${difficultyGuide}
     "question": "Η αναλυτική εκφώνηση της ερώτησης",
     "options": ["Επιλογή Α", "Επιλογή Β", "Επιλογή Γ", "Επιλογή Δ"],
     "correctIndex": 0,
-    "hint": "Μια έξυπνη υπόδειξη που βοηθά τον φοιτητή να σκεφτεί σωστά χωρίς να αποκαλύπτει την απάντηση.",
-    "explanation": "Αναλυτική επιστημονική επεξήγηση γιατί η σωστή απάντηση ισχύει και γιατί οι υπόλοιπες απορρίπτονται."
+    "hint": "Μια έξυπνη υπόδειξη χωρίς να αποκαλύπτει την απάντηση.",
+    "explanation": "Αναλυτική επιστημονική επεξήγηση γιατί η σωστή απάντηση ισχύει."
   }
 ]`;
 
@@ -590,12 +641,115 @@ ${difficultyGuide}
     setQuizLoading(false);
   };
 
+  // Δημοσίευση Quiz Battle στο Live Study Room
+  const shareQuizBattleToRoom = async () => {
+    if (!user || quizQuestions.length === 0 || battleShared) return;
+
+    const newBattleId = activeBattleId || `battle_${Date.now()}`;
+    const creatorName = profile?.full_name || user.email?.split("@")[0] || "Φοιτητής";
+
+    const payload: BattlePayload = {
+      battleId: newBattleId,
+      creator: creatorName,
+      difficulty: quizDifficulty,
+      questions: quizQuestions,
+    };
+
+    const senderDisplay = profile
+      ? `${profile.full_name} (${profile.semester})`
+      : creatorName;
+
+    const { data, error } = await supabase
+      .from("study_messages")
+      .insert([
+        {
+          course_name: courseName,
+          sender_name: senderDisplay,
+          message: `${BATTLE_PREFIX}${JSON.stringify(payload)}`,
+        },
+      ])
+      .select()
+      .single();
+
+    if (!error && data) {
+      setActiveBattleId(newBattleId);
+      setBattleShared(true);
+      setIsChatOpen(true);
+      setPeerMessages((prev) => {
+        if (prev.some((m) => m.id === data.id)) return prev;
+        const next = [...prev, data];
+        prevMsgCountRef.current = next.length;
+        return next;
+      });
+    }
+  };
+
+  // Αποδοχή πρόκλησης Quiz Battle από συμφοιτητή
+  const joinQuizBattle = (battle: BattlePayload) => {
+    setQuizQuestions(battle.questions);
+    setQuizDifficulty(
+      (battle.difficulty as "Βασικό" | "Εξεταστικής" | "Προχωρημένο") || "Εξεταστικής"
+    );
+    setActiveBattleId(battle.battleId);
+    setBattleShared(true);
+    setSelectedAnswers({});
+    setRevealedHints({});
+    setQuizSubmitted(false);
+    setShowQuizSetup(false);
+  };
+
   const calculateQuizScore = () => {
     let score = 0;
     quizQuestions.forEach((q, idx) => {
       if (selectedAnswers[idx] === q.correctIndex) score += 1;
     });
     return score;
+  };
+
+  // Υποβολή Quiz & αυτόματη καταχώρηση στο Battle Leaderboard (αν είναι ενεργό Battle)
+  const handleQuizSubmit = async () => {
+    setQuizSubmitted(true);
+
+    if (activeBattleId && user) {
+      const score = calculateQuizScore();
+      const total = quizQuestions.length;
+      const percentage = Math.round((score / total) * 100);
+      const playerName = profile?.full_name || user.email?.split("@")[0] || "Φοιτητής";
+
+      const scorePayload: BattleScorePayload = {
+        battleId: activeBattleId,
+        player: playerName,
+        score,
+        total,
+        percentage,
+      };
+
+      const senderDisplay = profile
+        ? `${profile.full_name} (${profile.semester})`
+        : playerName;
+
+      const { data } = await supabase
+        .from("study_messages")
+        .insert([
+          {
+            course_name: courseName,
+            sender_name: senderDisplay,
+            message: `${SCORE_PREFIX}${JSON.stringify(scorePayload)}`,
+          },
+        ])
+        .select()
+        .single();
+
+      if (data) {
+        setPeerMessages((prev) => {
+          if (prev.some((m) => m.id === data.id)) return prev;
+          const next = [...prev, data];
+          prevMsgCountRef.current = next.length;
+          return next;
+        });
+      }
+      setIsChatOpen(true);
+    }
   };
 
   const explainWrongAnswersWithTutor = () => {
@@ -619,7 +773,7 @@ ${difficultyGuide}
     sendAiMessage(summaryPrompt);
   };
 
-  // Αποστολή Μηνύματος στο Pop-up Live Study Room
+  // Αποστολή κανονικού μηνύματος στο Study Room
   const sendPeerMessage = async () => {
     if (!peerInput.trim() || !user) return;
     const textToSend = peerInput.trim();
@@ -656,6 +810,34 @@ ${difficultyGuide}
       });
     }
   };
+
+  // Υπολογισμός Leaderboard ανά battleId από τα μηνύματα του Study Room
+  const battleScoresMap: Record<string, BattleScorePayload[]> = {};
+  peerMessages.forEach((m) => {
+    if (m.message.startsWith(SCORE_PREFIX)) {
+      try {
+        const parsed: BattleScorePayload = JSON.parse(m.message.slice(SCORE_PREFIX.length));
+        if (!battleScoresMap[parsed.battleId]) {
+          battleScoresMap[parsed.battleId] = [];
+        }
+        // Κρατάμε το καλύτερο/τελευταίο σκορ ανά παίκτη
+        const existingIdx = battleScoresMap[parsed.battleId].findIndex(
+          (s) => s.player === parsed.player
+        );
+        if (existingIdx >= 0) {
+          battleScoresMap[parsed.battleId][existingIdx] = parsed;
+        } else {
+          battleScoresMap[parsed.battleId].push(parsed);
+        }
+      } catch {
+        // Ignore malformed score
+      }
+    }
+  });
+
+  Object.keys(battleScoresMap).forEach((bId) => {
+    battleScoresMap[bId].sort((a, b) => b.score - a.score || b.percentage - a.percentage);
+  });
 
   if (authLoading) {
     return (
@@ -821,24 +1003,74 @@ ${difficultyGuide}
 
       {/* Κύριο Workspace 2 Στηλών */}
       <main className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6 mt-6">
-        {/* Αριστερή Στήλη: Ενότητες Μαθημάτων & Βιβλιοθήκη PDFs */}
+        {/* Αριστερή Στήλη: Αυτόματο Ανέβασμα PDF & Ενότητες Μαθημάτων */}
         <aside className="lg:col-span-4 space-y-5">
-          {/* Section 1: Μαθήματα */}
-          <section className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-            <div className="flex items-center justify-between mb-3">
+          {/* Section 1: Έξυπνο Ανέβασμα PDF (Auto-Detect Μαθήματος) */}
+          <section className="bg-slate-900 border border-indigo-500/40 rounded-xl p-4 space-y-3 shadow-md">
+            <div className="flex items-center justify-between">
+              <h2 className="font-semibold flex items-center gap-2 text-indigo-300 text-sm">
+                <Sparkles className="w-4 h-4 text-amber-400" /> Έξυπνο Ανέβασμα PDF
+              </h2>
+              <span className="text-[10px] bg-indigo-950 text-indigo-300 border border-indigo-500/30 px-2 py-0.5 rounded-full">
+                Auto-Detect
+              </span>
+            </div>
+
+            <p className="text-[11px] text-slate-400">
+              Ανέβασε οποιοδήποτε PDF σημειώσεων και ο AI Agent θα εντοπίσει και θα δημιουργήσει
+              αυτόματα το μάθημα.
+            </p>
+
+            <label className="flex flex-col items-center justify-center border border-dashed border-slate-700 hover:border-indigo-500 rounded-lg p-3.5 cursor-pointer transition bg-slate-950/50">
+              <Upload className="w-5 h-5 text-indigo-400 mb-1" />
+              <span className="text-xs text-slate-200 text-center truncate max-w-full">
+                {file ? file.name : "Επίλεξε PDF σημειώσεων..."}
+              </span>
+              <input
+                type="file"
+                accept=".pdf"
+                onChange={(e) => setFile(e.target.files?.[0] || null)}
+                className="hidden"
+              />
+            </label>
+
+            <button
+              onClick={handlePdfUpload}
+              disabled={!file || uploading}
+              className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 py-2 rounded-lg text-xs font-semibold transition cursor-pointer"
+            >
+              {uploading ? "Αναγνώριση & Ευρετηρίαση..." : "Ανέβασμα & Αυτόματη Κατηγοριοποίηση"}
+            </button>
+
+            {uploadStatus.text && (
+              <p
+                className={`text-xs p-2 rounded-lg ${
+                  uploadStatus.type === "err"
+                    ? "bg-red-950/60 text-red-300 border border-red-800/50"
+                    : "bg-emerald-950/60 text-emerald-300 border border-emerald-800/50"
+                }`}
+              >
+                {uploadStatus.text}
+              </p>
+            )}
+          </section>
+
+          {/* Section 2: Μαθήματα & Αρχεία Επιλεγμένου Μαθήματος */}
+          <section className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3.5">
+            <div className="flex items-center justify-between">
               <h2 className="font-semibold flex items-center gap-2 text-slate-200 text-sm">
                 <FolderOpen className="w-4 h-4 text-indigo-400" /> Μαθήματα
               </h2>
               <button
                 onClick={() => setShowNewCourseBox(!showNewCourseBox)}
-                className="text-xs flex items-center gap-1 bg-indigo-600/20 hover:bg-indigo-600/40 text-indigo-300 border border-indigo-500/30 px-2 py-1 rounded-md transition cursor-pointer"
+                className="text-xs flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-1 rounded-md transition cursor-pointer"
               >
-                <Plus className="w-3.5 h-3.5" /> Νέο Μάθημα
+                <Plus className="w-3.5 h-3.5" /> Χειροκίνητο
               </button>
             </div>
 
             {showNewCourseBox && (
-              <div className="flex gap-1.5 mb-3">
+              <div className="flex gap-1.5">
                 <input
                   value={newCourseInput}
                   onChange={(e) => setNewCourseInput(e.target.value)}
@@ -850,12 +1082,12 @@ ${difficultyGuide}
                   onClick={handleAddCourse}
                   className="bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
                 >
-                  Προσθήκη
+                  OK
                 </button>
               </div>
             )}
 
-            <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
+            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
               {Object.values(coursesMap).map((c) => {
                 const isSelected = c.courseName === courseName;
                 return (
@@ -882,78 +1114,39 @@ ${difficultyGuide}
                 );
               })}
             </div>
-          </section>
 
-          {/* Section 2: Βιβλιοθήκη PDF & Ανέβασμα για το Επιλεγμένο Μάθημα */}
-          <section className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3.5">
-            <h2 className="font-semibold flex items-center justify-between text-slate-200 text-sm">
-              <span className="flex items-center gap-2">
-                <FileText className="w-4 h-4 text-emerald-400" /> Υλικό Μαθήματος
-              </span>
-              <span className="text-[11px] text-slate-400">
-                {currentCourseData.chunkCount} τμήματα ύλης
-              </span>
-            </h2>
-
+            {/* Λίστα PDF του επιλεγμένου μαθήματος */}
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5 space-y-1.5">
-              <p className="text-[11px] uppercase text-slate-400 font-semibold">
-                Διαθέσιμα Αρχεία στο «{courseName}»
-              </p>
+              <div className="flex items-center justify-between">
+                <p className="text-[11px] uppercase text-slate-400 font-semibold">
+                  Αρχεία στο «{courseName}»
+                </p>
+                <span className="text-[10px] text-slate-500">
+                  {currentCourseData.chunkCount} chunks
+                </span>
+              </div>
               {currentCourseData.files.length === 0 ? (
                 <p className="text-xs text-slate-500 py-1">
-                  Δεν έχουν ανέβει ακόμα PDF για αυτό το μάθημα.
+                  Δεν υπάρχουν ακόμα PDF σε αυτό το μάθημα.
                 </p>
               ) : (
-                <ul className="space-y-1 max-h-32 overflow-y-auto">
+                <ul className="space-y-1 max-h-28 overflow-y-auto">
                   {currentCourseData.files.map((fName, idx) => (
                     <li
                       key={idx}
                       className="flex items-center gap-2 text-xs text-slate-300 bg-slate-900/90 px-2.5 py-1.5 rounded border border-slate-800/80"
                     >
-                      <FileText className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <FileText className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                       <span className="truncate">{fName}</span>
                     </li>
                   ))}
                 </ul>
               )}
             </div>
-
-            <label className="flex flex-col items-center justify-center border border-dashed border-slate-700 hover:border-indigo-500 rounded-lg p-3.5 cursor-pointer transition bg-slate-950/40">
-              <Upload className="w-5 h-5 text-slate-400 mb-1" />
-              <span className="text-xs text-slate-300 text-center truncate max-w-full">
-                {file ? file.name : `Πρόσθεσε PDF στο «${courseName}»`}
-              </span>
-              <input
-                type="file"
-                accept=".pdf"
-                onChange={(e) => setFile(e.target.files?.[0] || null)}
-                className="hidden"
-              />
-            </label>
-
-            <button
-              onClick={handlePdfUpload}
-              disabled={!file || uploading}
-              className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 py-2 rounded-lg text-xs font-medium transition cursor-pointer"
-            >
-              {uploading ? "Επεξεργασία & Ευρετηρίαση..." : "Ανέβασμα στο Μάθημα"}
-            </button>
-
-            {uploadStatus.text && (
-              <p
-                className={`text-xs p-2 rounded-lg ${
-                  uploadStatus.type === "err"
-                    ? "bg-red-950/60 text-red-300 border border-red-800/50"
-                    : "bg-emerald-950/60 text-emerald-300 border border-emerald-800/50"
-                }`}
-              >
-                {uploadStatus.text}
-              </p>
-            )}
           </section>
         </aside>
 
-        {/* Κεντρικός Χώρος Μελέτης (AI Tutor, Quiz & Εργαλεία Ανάλυσης Ύλης) */}
+        {/* Κεντρικός Χώρος Μελέτης (AI Tutor, Quiz Battle & Εργαλεία Ανάλυσης Ύλης) */}
         <section className="lg:col-span-8 bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col h-[80vh]">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-slate-800">
             <div>
@@ -988,12 +1181,12 @@ ${difficultyGuide}
             </div>
           </div>
 
-          {/* Πάνελ Ρυθμίσεων Εμπλουτισμένου Quiz */}
+          {/* Πάνελ Ρυθμίσεων Quiz */}
           {showQuizSetup && (
             <div className="mt-3 bg-slate-950 border border-emerald-500/40 rounded-xl p-4 space-y-3 shadow-lg">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
-                  <SlidersHorizontal className="w-3.5 h-3.5" /> Προσαρμογή Τεστ Αυτοαξιολόγησης
+                  <SlidersHorizontal className="w-3.5 h-3.5" /> Προσαρμογή Τεστ & Quiz Battle
                 </span>
                 <button
                   onClick={() => setShowQuizSetup(false)}
@@ -1058,35 +1251,97 @@ ${difficultyGuide}
             </div>
           )}
 
-          {/* Περιοχή Ανάγνωσης, Quiz & Συνομιλίας με τον AI Tutor */}
+          {/* Περιοχή Ανάγνωσης, Quiz Battle & Συνομιλίας */}
           <div className="flex-1 overflow-y-auto py-4 space-y-4 pr-2">
-            {/* Εμπλουτισμένο Διαδραστικό Quiz UI */}
+            {/* Διαδραστικό Quiz & Shared Battle UI */}
             {quizQuestions.length > 0 && (
               <div className="bg-slate-950/90 border border-emerald-500/40 rounded-2xl p-5 space-y-5 shadow-lg">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
                   <div className="flex items-center gap-2.5">
-                    <Trophy className="w-5 h-5 text-amber-400" />
+                    {activeBattleId ? (
+                      <Swords className="w-5 h-5 text-amber-400" />
+                    ) : (
+                      <Trophy className="w-5 h-5 text-amber-400" />
+                    )}
                     <div>
                       <div className="flex items-center gap-2">
                         <h3 className="font-bold text-sm text-emerald-300">
-                          Quiz Αυτοαξιολόγησης — {courseName}
+                          {activeBattleId ? "Shared Quiz Battle" : "Quiz Αυτοαξιολόγησης"} —{" "}
+                          {courseName}
                         </h3>
                         <span className="text-[10px] bg-indigo-950 border border-indigo-500/40 text-indigo-300 px-2 py-0.5 rounded-full">
                           {quizDifficulty}
                         </span>
                       </div>
                       <p className="text-[11px] text-slate-400">
-                        Απάντησε σε όλες τις ερωτήσεις και δες αναλυτική επεξήγηση & AI coaching
+                        {activeBattleId
+                          ? "Το σκορ σου καταγράφεται αυτόματα στο Live Leaderboard του Study Room!"
+                          : "Προκάλεσε τους συμφοιτητές σου πατώντας «Quiz Battle» δεξιά"}
                       </p>
                     </div>
                   </div>
-                  <button
-                    onClick={() => setQuizQuestions([])}
-                    className="text-xs text-slate-400 hover:text-white flex items-center gap-1 bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" /> Κλείσιμο
-                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={shareQuizBattleToRoom}
+                      disabled={battleShared}
+                      className={`text-xs flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer ${
+                        battleShared
+                          ? "bg-amber-950/60 border border-amber-500/40 text-amber-300"
+                          : "bg-amber-600 hover:bg-amber-500 text-white shadow-sm"
+                      }`}
+                    >
+                      <Swords className="w-3.5 h-3.5" />
+                      {battleShared ? "Ενεργό στο Study Room" : "Quiz Battle"}
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        setQuizQuestions([]);
+                        setActiveBattleId(null);
+                        setBattleShared(false);
+                      }}
+                      className="text-xs text-slate-400 hover:text-white flex items-center gap-1 bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-800 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" /> Κλείσιμο
+                    </button>
+                  </div>
                 </div>
+
+                {/* Live Leaderboard μέσα στο Quiz (όταν είναι ενεργό Battle) */}
+                {activeBattleId && battleScoresMap[activeBattleId]?.length > 0 && (
+                  <div className="bg-slate-900 border border-amber-500/30 rounded-xl p-3.5 space-y-2">
+                    <p className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                      <Medal className="w-4 h-4" /> Ζωντανή Κατάταξη (Leaderboard)
+                    </p>
+                    <div className="space-y-1.5">
+                      {battleScoresMap[activeBattleId].map((entry, idx) => (
+                        <div
+                          key={entry.player}
+                          className="flex items-center justify-between text-xs bg-slate-950/80 px-3 py-1.5 rounded-lg border border-slate-800"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`font-bold w-5 text-center ${
+                                idx === 0
+                                  ? "text-amber-400"
+                                  : idx === 1
+                                  ? "text-slate-300"
+                                  : "text-amber-700"
+                              }`}
+                            >
+                              #{idx + 1}
+                            </span>
+                            <span className="text-slate-200 font-medium">{entry.player}</span>
+                          </div>
+                          <span className="font-bold text-emerald-400">
+                            {entry.score}/{entry.total} ({entry.percentage}%)
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Κάρτα Αποτελεσμάτων & Αποτίμησης */}
                 {quizSubmitted && (
@@ -1240,7 +1495,7 @@ ${difficultyGuide}
 
                 {!quizSubmitted && (
                   <button
-                    onClick={() => setQuizSubmitted(true)}
+                    onClick={handleQuizSubmit}
                     disabled={Object.keys(selectedAnswers).length < quizQuestions.length}
                     className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer"
                   >
@@ -1248,6 +1503,8 @@ ${difficultyGuide}
                       ? `Απάντησε σε όλες τις ερωτήσεις (${Object.keys(selectedAnswers).length}/${
                           quizQuestions.length
                         })`
+                      : activeBattleId
+                      ? "Υποβολή & Αποστολή Σκορ στο Battle"
                       : "Υποβολή & Βαθμολογία"}
                   </button>
                 )}
@@ -1262,13 +1519,13 @@ ${difficultyGuide}
                   Έτοιμοι για διάβασμα στο μάθημα «{courseName}»
                 </p>
                 <p className="text-xs text-slate-500">
-                  Πάτα «Περίληψη Ύλης» για να μελετήσεις τις σημειώσεις, πάτα «Διαδραστικό Quiz»
-                  για τεστ επιπέδου εξεταστικής ή κάνε μια ερώτηση παρακάτω.
+                  Πάτα «Περίληψη Ύλης», φτιάξε «Διαδραστικό Quiz» και προκάλεσε τους συμφοιτητές
+                  σου σε «Quiz Battle» μέσω του Study Room!
                 </p>
               </div>
             )}
 
-            {/* Μηνύματα AI Tutor (Rich Markdown & LaTeX) */}
+            {/* Μηνύματα AI Tutor */}
             {aiMessages.map((msg, idx) => (
               <div
                 key={idx}
@@ -1383,7 +1640,7 @@ ${difficultyGuide}
       {/* FLOATING POP-UP LIVE STUDY ROOM (Κάτω Δεξιά Γωνία) */}
       <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end">
         {isChatOpen && (
-          <div className="mb-3 w-80 sm:w-96 h-[460px] bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+          <div className="mb-3 w-80 sm:w-96 h-[480px] bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
             <div className="bg-slate-800/90 px-4 py-3 border-b border-slate-700">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -1426,14 +1683,107 @@ ${difficultyGuide}
               </div>
             )}
 
-            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+            {/* Ροή μηνυμάτων + Κάρτες Quiz Battle & Scores */}
+            <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
               {peerMessages.length === 0 && !chatError && (
                 <div className="text-center text-slate-500 text-xs mt-12 px-4">
-                  Κανένα μήνυμα ακόμα για το «{courseName}». Στείλε μήνυμα στους συμφοιτητές που
-                  διαβάζουν τώρα!
+                  Κανένα μήνυμα ακόμα για το «{courseName}». Στείλε μήνυμα ή ξεκίνα ένα Quiz Battle!
                 </div>
               )}
+
               {peerMessages.map((m, idx) => {
+                // 1. Κάρτα Πρόκλησης Quiz Battle
+                if (m.message.startsWith(BATTLE_PREFIX)) {
+                  try {
+                    const battle: BattlePayload = JSON.parse(
+                      m.message.slice(BATTLE_PREFIX.length)
+                    );
+                    const scores = battleScoresMap[battle.battleId] || [];
+                    const isCurrentlyPlaying = activeBattleId === battle.battleId;
+
+                    return (
+                      <div
+                        key={m.id || idx}
+                        className="bg-gradient-to-br from-amber-950/80 to-indigo-950/80 border border-amber-500/50 rounded-xl p-3 space-y-2 shadow-md"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-amber-300 flex items-center gap-1.5">
+                            <Swords className="w-3.5 h-3.5" /> QUIZ BATTLE
+                          </span>
+                          <span className="text-[10px] bg-slate-900/80 text-indigo-300 px-2 py-0.5 rounded-full">
+                            {battle.difficulty} • {battle.questions.length} ερ.
+                          </span>
+                        </div>
+
+                        <p className="text-xs text-slate-200">
+                          Ο/Η <strong className="text-white">{battle.creator}</strong> προκαλεί
+                          τους συμφοιτητές σε Quiz!
+                        </p>
+
+                        {scores.length > 0 && (
+                          <div className="bg-slate-950/70 rounded-lg p-2 space-y-1">
+                            <p className="text-[10px] uppercase text-amber-400 font-semibold">
+                              Κατάταξη:
+                            </p>
+                            {scores.map((s, sIdx) => (
+                              <div
+                                key={s.player}
+                                className="flex justify-between text-[11px] text-slate-200"
+                              >
+                                <span>
+                                  {sIdx === 0 ? "🏆" : `${sIdx + 1}.`} {s.player}
+                                </span>
+                                <span className="font-bold text-emerald-400">
+                                  {s.score}/{s.total} ({s.percentage}%)
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <button
+                          onClick={() => joinQuizBattle(battle)}
+                          className={`w-full py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                            isCurrentlyPlaying
+                              ? "bg-emerald-700/60 text-emerald-200 border border-emerald-500/40"
+                              : "bg-amber-500 hover:bg-amber-400 text-slate-950"
+                          }`}
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          {isCurrentlyPlaying ? "Ενεργό στον χώρο μελέτης" : "Αποδοχή & Παίξε"}
+                        </button>
+                      </div>
+                    );
+                  } catch {
+                    return null;
+                  }
+                }
+
+                // 2. Ειδοποίηση ολοκλήρωσης σκορ
+                if (m.message.startsWith(SCORE_PREFIX)) {
+                  try {
+                    const scoreData: BattleScorePayload = JSON.parse(
+                      m.message.slice(SCORE_PREFIX.length)
+                    );
+                    return (
+                      <div
+                        key={m.id || idx}
+                        className="bg-emerald-950/50 border border-emerald-500/30 rounded-lg px-3 py-1.5 text-[11px] text-emerald-200 flex items-center justify-between"
+                      >
+                        <span>
+                          🏅 <strong>{scoreData.player}</strong> ολοκλήρωσε το Battle!
+                        </span>
+                        <span className="font-bold text-amber-300">
+                          {scoreData.score}/{scoreData.total} ({scoreData.percentage}%)
+                        </span>
+                      </div>
+                    );
+                  } catch {
+                    return null;
+                  }
+                }
+
+                // 3. Κανονικό μήνυμα συνομιλίας
                 const isMe = profile
                   ? m.sender_name.startsWith(profile.full_name)
                   : m.sender_name === user.email?.split("@")[0];
