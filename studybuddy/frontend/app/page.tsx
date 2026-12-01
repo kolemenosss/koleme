@@ -23,6 +23,13 @@ import {
   Plus,
   FolderOpen,
   Layers,
+  CheckCircle2,
+  XCircle,
+  Trophy,
+  RotateCcw,
+  Lightbulb,
+  SlidersHorizontal,
+  BrainCircuit,
 } from "lucide-react";
 
 const supabase = createClient(
@@ -52,6 +59,16 @@ interface CourseMaterial {
   courseName: string;
   files: string[];
   chunkCount: number;
+}
+
+interface QuizQuestion {
+  topic?: string;
+  difficulty?: string;
+  question: string;
+  options: string[];
+  correctIndex: number;
+  hint?: string;
+  explanation: string;
 }
 
 const DEFAULT_COURSES = [
@@ -95,6 +112,19 @@ export default function StudyBuddyApp() {
   const [aiMessages, setAiMessages] = useState<{ role: "user" | "ai"; text: string }[]>([]);
   const [aiInput, setAiInput] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
+
+  // Enriched Interactive Quiz State
+  const [showQuizSetup, setShowQuizSetup] = useState(false);
+  const [quizDifficulty, setQuizDifficulty] = useState<"Βασικό" | "Εξεταστικής" | "Προχωρημένο">(
+    "Εξεταστικής"
+  );
+  const [quizCount, setQuizCount] = useState<number>(5);
+  const [quizTopicFocus, setQuizTopicFocus] = useState("");
+  const [quizQuestions, setQuizQuestions] = useState<QuizQuestion[]>([]);
+  const [quizLoading, setQuizLoading] = useState(false);
+  const [selectedAnswers, setSelectedAnswers] = useState<Record<number, number>>({});
+  const [revealedHints, setRevealedHints] = useState<Record<number, boolean>>({});
+  const [quizSubmitted, setQuizSubmitted] = useState(false);
 
   // Floating Pop-up Study Room State
   const [isChatOpen, setIsChatOpen] = useState(false);
@@ -223,6 +253,8 @@ export default function StudyBuddyApp() {
     setNewCourseInput("");
     setShowNewCourseBox(false);
     setAiMessages([]);
+    setQuizQuestions([]);
+    setShowQuizSetup(false);
     setUnreadCount(0);
     prevMsgCountRef.current = 0;
   };
@@ -231,6 +263,11 @@ export default function StudyBuddyApp() {
     if (selected === courseName) return;
     setCourseName(selected);
     setAiMessages([]);
+    setQuizQuestions([]);
+    setShowQuizSetup(false);
+    setSelectedAnswers({});
+    setRevealedHints({});
+    setQuizSubmitted(false);
     setUnreadCount(0);
     prevMsgCountRef.current = 0;
   };
@@ -269,13 +306,14 @@ export default function StudyBuddyApp() {
   const handleLogout = async () => {
     await supabase.auth.signOut();
     setAiMessages([]);
+    setQuizQuestions([]);
     setPeerMessages([]);
   };
 
   // Auto-scroll
   useEffect(() => {
     aiEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [aiMessages, aiLoading]);
+  }, [aiMessages, aiLoading, quizQuestions]);
 
   useEffect(() => {
     if (isChatOpen) {
@@ -409,15 +447,16 @@ export default function StudyBuddyApp() {
     setUploading(false);
   };
 
-  // Ερώτηση στον StudyBuddy AI Agent (με έλεγχο ύπαρξης PDF στο μάθημα)
+  // Ερώτηση στον StudyBuddy AI Agent
   const sendAiMessage = async (customPrompt?: string) => {
     const query = customPrompt || aiInput;
     if (!query.trim() || aiLoading) return;
 
+    setQuizQuestions([]);
+    setShowQuizSetup(false);
     setAiMessages((prev) => [...prev, { role: "user", text: query }]);
     if (!customPrompt) setAiInput("");
 
-    // Έλεγχος αν το τρέχον μάθημα έχει ανεβασμένο υλικό (PDF)
     const courseData = coursesMap[courseName];
     if (!courseData || courseData.chunkCount === 0) {
       setAiMessages((prev) => [
@@ -454,6 +493,130 @@ export default function StudyBuddyApp() {
       ]);
     }
     setAiLoading(false);
+  };
+
+  // Δημιουργία Εμπλουτισμένου Διαδραστικού Quiz
+  const generateInteractiveQuiz = async () => {
+    if (quizLoading || aiLoading) return;
+
+    const courseData = coursesMap[courseName];
+    if (!courseData || courseData.chunkCount === 0) {
+      setShowQuizSetup(false);
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          role: "ai",
+          text: `Δεν υπάρχει ακόμα ανεβασμένο υλικό (PDF) για το μάθημα **«${courseName}»** ώστε να δημιουργηθεί Quiz.`,
+        },
+      ]);
+      return;
+    }
+
+    setShowQuizSetup(false);
+    setQuizLoading(true);
+    setQuizQuestions([]);
+    setSelectedAnswers({});
+    setRevealedHints({});
+    setQuizSubmitted(false);
+
+    const focusInstruction = quizTopicFocus.trim()
+      ? `Εστίασε ΚΥΡΙΩΣ στη θεματική ενότητα: "${quizTopicFocus.trim()}".`
+      : `Κάλυψε διαφορετικές, σημαντικές θεματικές ενότητες από το εσωτερικό των σημειώσεων (όχι μόνο την αρχή).`;
+
+    const difficultyGuide =
+      quizDifficulty === "Βασικό"
+        ? "Επίπεδο Βασικό: Έλεγχος κατανόησης θεμελιωδών ορισμών, εννοιών και βασικών αρχών."
+        : quizDifficulty === "Προχωρημένο"
+        ? "Επίπεδο Προχωρημένο: Συνδυαστικές ερωτήσεις κρίσης, ανάλυση οριακών περιπτώσεων, πολυπλοκότητας ή μαθηματικών αποδείξεων με ρεαλιστικές παραπλανητικές επιλογές."
+        : "Επίπεδο Εξεταστικής: Ερωτήσεις εφαρμογής της θεωρίας στην πράξη, σύγκρισης μεθόδων, επίλυσης προβλημάτων και ερμηνείας αποτελεσμάτων.";
+
+    const quizPrompt = `Είσαι καθηγητής πανεπιστημίου. Δημιούργησε ένα ουσιαστικό, υψηλού επιπέδου τεστ αυτοαξιολόγησης ${quizCount} ερωτήσεων πολλαπλής επιλογής ΑΠΟΚΛΕΙΣΤΙΚΑ πάνω στην επιστημονική ύλη του μαθήματος "${courseName}".
+${focusInstruction}
+${difficultyGuide}
+
+ΑΥΣΤΗΡΟΙ ΚΑΝΟΝΕΣ (ΜΗΝ ΤΟΥΣ ΠΑΡΑΒΕΙΣ):
+1. ΑΠΑΓΟΡΕΥΟΝΤΑΙ ΑΥΣΤΗΡΑ ερωτήσεις για οργανωτικά, διοικητικά ή τυπικά στοιχεία του PDF (όπως ημερομηνίες παράδοσης εργασιών, εξάμηνα, ονόματα καθηγητών, αίθουσες, βαθμολόγηση μαθήματος, κωδικούς, βιβλιογραφία, πίνακα περιεχομένων ή αριθμούς σελίδων).
+2. Κάθε ερώτηση πρέπει να εξετάζει ουσιαστική γνώση: μηχανισμούς λειτουργίας, αλγορίθμους, μαθηματικούς τύπους, φυσικούς νόμους, πλεονεκτήματα/μειονεκτήματα μεθόδων ή πρακτικά σενάρια εφαρμογής.
+3. Οι 4 επιλογές (options) πρέπει να είναι επιστημονικά εύλογες, ισοδύναμου μήκους και να μην έχουν προφανείς γελοίες παγίδες.
+4. Χρησιμοποίησε LaTeX ($...$) όπου υπάρχουν μαθηματικές εκφράσεις, μεταβλητές, σύμβολα ή τύποι.
+
+Επίστρεψε ΜΟΝΟ ένα έγκυρο JSON array (χωρίς εισαγωγικό κείμενο ή σχόλια) με ακριβώς ${quizCount} αντικείμενα αυτής της δομής:
+[
+  {
+    "topic": "Σύντομος τίτλος ενότητας (2-4 λέξεις)",
+    "difficulty": "${quizDifficulty}",
+    "question": "Η αναλυτική εκφώνηση της ερώτησης",
+    "options": ["Επιλογή Α", "Επιλογή Β", "Επιλογή Γ", "Επιλογή Δ"],
+    "correctIndex": 0,
+    "hint": "Μια έξυπνη υπόδειξη που βοηθά τον φοιτητή να σκεφτεί σωστά χωρίς να αποκαλύπτει την απάντηση.",
+    "explanation": "Αναλυτική επιστημονική επεξήγηση γιατί η σωστή απάντηση ισχύει και γιατί οι υπόλοιπες απορρίπτονται."
+  }
+]`;
+
+    try {
+      const res = await fetch(process.env.NEXT_PUBLIC_N8N_AGENT_URL!, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: quizPrompt,
+          course_name: courseName,
+          user_id: `${user?.id || "student"}_quiz_${Date.now()}`,
+        }),
+      });
+      const data = await res.json();
+      const rawReply: string = data.reply || "";
+
+      const jsonMatch = rawReply.match(/\[[\s\S]*\]/);
+      if (jsonMatch) {
+        const parsed: QuizQuestion[] = JSON.parse(jsonMatch[0]);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setQuizQuestions(parsed);
+        } else {
+          throw new Error("Empty quiz array");
+        }
+      } else {
+        setAiMessages((prev) => [...prev, { role: "ai", text: rawReply }]);
+      }
+    } catch {
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          role: "ai",
+          text: "Δεν κατέστη δυνατή η δημιουργία διαδραστικού Quiz αυτή τη στιγμή. Δοκίμασε ξανά.",
+        },
+      ]);
+    }
+
+    setQuizLoading(false);
+  };
+
+  const calculateQuizScore = () => {
+    let score = 0;
+    quizQuestions.forEach((q, idx) => {
+      if (selectedAnswers[idx] === q.correctIndex) score += 1;
+    });
+    return score;
+  };
+
+  const explainWrongAnswersWithTutor = () => {
+    const wrongItems = quizQuestions
+      .map((q, idx) => ({ q, idx, chosen: selectedAnswers[idx] }))
+      .filter((item) => item.chosen !== item.q.correctIndex);
+
+    if (wrongItems.length === 0) return;
+
+    const summaryPrompt =
+      `Έκανα ένα Quiz στο μάθημα "${courseName}" και έκανα λάθος στις εξής ερωτήσεις. Εξήγησέ μου αναλυτικά τη θεωρία πίσω από κάθε μία ώστε να το κατανοήσω πλήρως:\n\n` +
+      wrongItems
+        .map(
+          (item, i) =>
+            `${i + 1}. **Ερώτηση:** ${item.q.question}\n   - Η δική μου λάθος επιλογή: ${
+              item.q.options[item.chosen] ?? "Καμία"
+            }\n   - Σωστή απάντηση: ${item.q.options[item.q.correctIndex]}`
+        )
+        .join("\n\n");
+
+    sendAiMessage(summaryPrompt);
   };
 
   // Αποστολή Μηνύματος στο Pop-up Live Study Room
@@ -656,7 +819,7 @@ export default function StudyBuddyApp() {
         </div>
       </header>
 
-      {/* Κύριο Workspace 2 Στηλών: Αριστερά Μαθήματα & Υλικό (4 cols) | Δεξιά Μελέτη & AI Tutor (8 cols) */}
+      {/* Κύριο Workspace 2 Στηλών */}
       <main className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6 mt-6">
         {/* Αριστερή Στήλη: Ενότητες Μαθημάτων & Βιβλιοθήκη PDFs */}
         <aside className="lg:col-span-4 space-y-5">
@@ -732,7 +895,6 @@ export default function StudyBuddyApp() {
               </span>
             </h2>
 
-            {/* Λίστα PDF που έχουν ανέβει για αυτό το μάθημα */}
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5 space-y-1.5">
               <p className="text-[11px] uppercase text-slate-400 font-semibold">
                 Διαθέσιμα Αρχεία στο «{courseName}»
@@ -756,7 +918,6 @@ export default function StudyBuddyApp() {
               )}
             </div>
 
-            {/* Ανέβασμα νέου PDF στο μάθημα */}
             <label className="flex flex-col items-center justify-center border border-dashed border-slate-700 hover:border-indigo-500 rounded-lg p-3.5 cursor-pointer transition bg-slate-950/40">
               <Upload className="w-5 h-5 text-slate-400 mb-1" />
               <span className="text-xs text-slate-300 text-center truncate max-w-full">
@@ -792,7 +953,7 @@ export default function StudyBuddyApp() {
           </section>
         </aside>
 
-        {/* Κεντρικός Χώρος Μελέτης (AI Tutor & Εργαλεία Ανάλυσης Ύλης) */}
+        {/* Κεντρικός Χώρος Μελέτης (AI Tutor, Quiz & Εργαλεία Ανάλυσης Ύλης) */}
         <section className="lg:col-span-8 bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col h-[80vh]">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-slate-800">
             <div>
@@ -811,37 +972,303 @@ export default function StudyBuddyApp() {
                     "Φτιάξε μια αναλυτική και δομημένη περίληψη με ενότητες και bullet points από όλα τα διαθέσιμα PDF του μαθήματος."
                   )
                 }
-                className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
+                disabled={aiLoading || quizLoading}
+                className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5 text-amber-400" /> Περίληψη Ύλης
               </button>
               <button
-                onClick={() =>
-                  sendAiMessage(
-                    "Δημιούργησε ένα διαδραστικό τεστ αυτοαξιολόγησης 5 ερωτήσεων πολλαπλής επιλογής πάνω σε όλο το υλικό του μαθήματος."
-                  )
-                }
-                className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
+                onClick={() => setShowQuizSetup(!showQuizSetup)}
+                disabled={aiLoading || quizLoading}
+                className="flex items-center gap-1.5 bg-emerald-600/20 hover:bg-emerald-600/40 disabled:opacity-50 text-emerald-300 border border-emerald-500/40 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
               >
-                <CheckSquare className="w-3.5 h-3.5 text-emerald-400" /> Τεστ Αυτοαξιολόγησης
+                <CheckSquare className="w-3.5 h-3.5 text-emerald-400" />
+                {quizLoading ? "Σύνταξη Quiz..." : "Διαδραστικό Quiz"}
               </button>
             </div>
           </div>
 
-          {/* Περιοχή Ανάγνωσης & Συνομιλίας με τον AI Tutor (Rich Markdown & LaTeX) */}
+          {/* Πάνελ Ρυθμίσεων Εμπλουτισμένου Quiz */}
+          {showQuizSetup && (
+            <div className="mt-3 bg-slate-950 border border-emerald-500/40 rounded-xl p-4 space-y-3 shadow-lg">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
+                  <SlidersHorizontal className="w-3.5 h-3.5" /> Προσαρμογή Τεστ Αυτοαξιολόγησης
+                </span>
+                <button
+                  onClick={() => setShowQuizSetup(false)}
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">Επίπεδο Δυσκολίας</label>
+                  <select
+                    value={quizDifficulty}
+                    onChange={(e) =>
+                      setQuizDifficulty(
+                        e.target.value as "Βασικό" | "Εξεταστικής" | "Προχωρημένο"
+                      )
+                    }
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-emerald-500"
+                  >
+                    <option value="Βασικό">Βασικό (Ορισμοί & Θεωρία)</option>
+                    <option value="Εξεταστικής">Εξεταστικής (Εφαρμογή & Ανάλυση)</option>
+                    <option value="Προχωρημένο">Προχωρημένο (Συνδυαστικά & Παγίδες)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">Πλήθος Ερωτήσεων</label>
+                  <select
+                    value={quizCount}
+                    onChange={(e) => setQuizCount(Number(e.target.value))}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-emerald-500"
+                  >
+                    <option value={5}>5 Ερωτήσεις (Γρήγορο)</option>
+                    <option value={8}>8 Ερωτήσεις (Πλήρες)</option>
+                    <option value={10}>10 Ερωτήσεις (Προσομοίωση)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">
+                    Εστίαση σε Ενότητα (Προαιρετικό)
+                  </label>
+                  <input
+                    value={quizTopicFocus}
+                    onChange={(e) => setQuizTopicFocus(e.target.value)}
+                    placeholder="π.χ. Κληρονομικότητα, SQL..."
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  onClick={generateInteractiveQuiz}
+                  className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer"
+                >
+                  Έναρξη Quiz ({quizCount} ερωτήσεις)
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Περιοχή Ανάγνωσης, Quiz & Συνομιλίας με τον AI Tutor */}
           <div className="flex-1 overflow-y-auto py-4 space-y-4 pr-2">
-            {aiMessages.length === 0 && (
+            {/* Εμπλουτισμένο Διαδραστικό Quiz UI */}
+            {quizQuestions.length > 0 && (
+              <div className="bg-slate-950/90 border border-emerald-500/40 rounded-2xl p-5 space-y-5 shadow-lg">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                  <div className="flex items-center gap-2.5">
+                    <Trophy className="w-5 h-5 text-amber-400" />
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h3 className="font-bold text-sm text-emerald-300">
+                          Quiz Αυτοαξιολόγησης — {courseName}
+                        </h3>
+                        <span className="text-[10px] bg-indigo-950 border border-indigo-500/40 text-indigo-300 px-2 py-0.5 rounded-full">
+                          {quizDifficulty}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        Απάντησε σε όλες τις ερωτήσεις και δες αναλυτική επεξήγηση & AI coaching
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setQuizQuestions([])}
+                    className="text-xs text-slate-400 hover:text-white flex items-center gap-1 bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-800 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" /> Κλείσιμο
+                  </button>
+                </div>
+
+                {/* Κάρτα Αποτελεσμάτων & Αποτίμησης */}
+                {quizSubmitted && (
+                  <div className="bg-indigo-950/80 border border-indigo-500/50 rounded-xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-sm font-bold text-white">
+                          Βαθμολογία: {calculateQuizScore()} / {quizQuestions.length} (
+                          {Math.round((calculateQuizScore() / quizQuestions.length) * 100)}%)
+                        </p>
+                        <p className="text-xs text-indigo-200 mt-0.5">
+                          {calculateQuizScore() === quizQuestions.length
+                            ? "Άριστα! Έχεις κατανοήσει πλήρως τη συγκεκριμένη ύλη."
+                            : "Δες παρακάτω τις επεξηγήσεις ή ζήτα από τον AI Tutor να σου αναλύσει τα λάθη."}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        {calculateQuizScore() < quizQuestions.length && (
+                          <button
+                            onClick={explainWrongAnswersWithTutor}
+                            className="flex items-center gap-1.5 bg-amber-600 hover:bg-amber-500 text-white px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                          >
+                            <BrainCircuit className="w-3.5 h-3.5" /> Εξήγησέ μου τα λάθη
+                          </button>
+                        )}
+                        <button
+                          onClick={generateInteractiveQuiz}
+                          className="flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" /> Νέο Quiz
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Λίστα Ερωτήσεων */}
+                <div className="space-y-4">
+                  {quizQuestions.map((q, qIdx) => {
+                    const userChoice = selectedAnswers[qIdx];
+                    const isHintShown = !!revealedHints[qIdx];
+                    return (
+                      <div
+                        key={qIdx}
+                        className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] uppercase tracking-wider bg-slate-800 text-indigo-300 px-2 py-0.5 rounded font-semibold">
+                            {q.topic || `Ενότητα ${qIdx + 1}`}
+                          </span>
+                          {!quizSubmitted && q.hint && (
+                            <button
+                              onClick={() =>
+                                setRevealedHints((prev) => ({ ...prev, [qIdx]: !prev[qIdx] }))
+                              }
+                              className="text-[11px] text-amber-400 hover:text-amber-300 flex items-center gap-1 cursor-pointer"
+                            >
+                              <Lightbulb className="w-3.5 h-3.5" />
+                              {isHintShown ? "Απόκρυψη Υπόδειξης" : "Υπόδειξη"}
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="text-sm font-semibold text-slate-100 flex gap-2">
+                          <span className="text-indigo-400">{qIdx + 1}.</span>
+                          <div className="flex-1">
+                            <ReactMarkdown
+                              remarkPlugins={[remarkMath, remarkGfm]}
+                              rehypePlugins={[rehypeKatex]}
+                            >
+                              {q.question}
+                            </ReactMarkdown>
+                          </div>
+                        </div>
+
+                        {isHintShown && !quizSubmitted && q.hint && (
+                          <div className="text-xs bg-amber-950/40 border border-amber-500/30 text-amber-200 px-3 py-2 rounded-lg">
+                            <strong>Υπόδειξη:</strong> {q.hint}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 gap-2">
+                          {q.options.map((opt, optIdx) => {
+                            const isSelected = userChoice === optIdx;
+                            const isCorrect = q.correctIndex === optIdx;
+
+                            let optionStyle =
+                              "bg-slate-950/70 border-slate-800 text-slate-300 hover:border-indigo-500/60";
+                            if (!quizSubmitted && isSelected) {
+                              optionStyle =
+                                "bg-indigo-600/30 border-indigo-500 text-white font-medium";
+                            } else if (quizSubmitted) {
+                              if (isCorrect) {
+                                optionStyle =
+                                  "bg-emerald-950/80 border-emerald-500 text-emerald-200 font-medium";
+                              } else if (isSelected && !isCorrect) {
+                                optionStyle =
+                                  "bg-red-950/80 border-red-500 text-red-200 line-through";
+                              } else {
+                                optionStyle = "bg-slate-950/40 border-slate-800/60 text-slate-500";
+                              }
+                            }
+
+                            return (
+                              <button
+                                key={optIdx}
+                                disabled={quizSubmitted}
+                                onClick={() =>
+                                  setSelectedAnswers((prev) => ({ ...prev, [qIdx]: optIdx }))
+                                }
+                                className={`w-full text-left px-3.5 py-2.5 rounded-lg border text-xs flex items-center justify-between gap-2 transition cursor-pointer ${optionStyle}`}
+                              >
+                                <div className="flex items-center gap-2.5 flex-1">
+                                  <span className="font-bold text-slate-400">
+                                    {String.fromCharCode(65 + optIdx)}.
+                                  </span>
+                                  <ReactMarkdown
+                                    remarkPlugins={[remarkMath, remarkGfm]}
+                                    rehypePlugins={[rehypeKatex]}
+                                  >
+                                    {opt}
+                                  </ReactMarkdown>
+                                </div>
+                                {quizSubmitted && isCorrect && (
+                                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                                )}
+                                {quizSubmitted && isSelected && !isCorrect && (
+                                  <XCircle className="w-4 h-4 text-red-400 shrink-0" />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {quizSubmitted && q.explanation && (
+                          <div className="text-xs bg-slate-950 border-l-2 border-amber-400 p-2.5 rounded-r-lg text-slate-300">
+                            <strong className="text-amber-300">Επεξήγηση: </strong>
+                            <ReactMarkdown
+                              remarkPlugins={[remarkMath, remarkGfm]}
+                              rehypePlugins={[rehypeKatex]}
+                            >
+                              {q.explanation}
+                            </ReactMarkdown>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {!quizSubmitted && (
+                  <button
+                    onClick={() => setQuizSubmitted(true)}
+                    disabled={Object.keys(selectedAnswers).length < quizQuestions.length}
+                    className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer"
+                  >
+                    {Object.keys(selectedAnswers).length < quizQuestions.length
+                      ? `Απάντησε σε όλες τις ερωτήσεις (${Object.keys(selectedAnswers).length}/${
+                          quizQuestions.length
+                        })`
+                      : "Υποβολή & Βαθμολογία"}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Empty State */}
+            {aiMessages.length === 0 && quizQuestions.length === 0 && !quizLoading && (
               <div className="text-center text-slate-400 text-sm mt-16 max-w-md mx-auto space-y-2">
                 <BookOpen className="w-10 h-10 text-indigo-400/50 mx-auto mb-2" />
                 <p className="font-medium text-slate-200">
                   Έτοιμοι για διάβασμα στο μάθημα «{courseName}»
                 </p>
                 <p className="text-xs text-slate-500">
-                  Πάτα «Περίληψη Ύλης» για να μελετήσεις τις σημειώσεις, κάνε μια συγκεκριμένη
-                  ερώτηση ή άνοιξε το Live Study Room κάτω δεξιά για να μιλήσεις με συμφοιτητές.
+                  Πάτα «Περίληψη Ύλης» για να μελετήσεις τις σημειώσεις, πάτα «Διαδραστικό Quiz»
+                  για τεστ επιπέδου εξεταστικής ή κάνε μια ερώτηση παρακάτω.
                 </p>
               </div>
             )}
+
+            {/* Μηνύματα AI Tutor (Rich Markdown & LaTeX) */}
             {aiMessages.map((msg, idx) => (
               <div
                 key={idx}
@@ -923,9 +1350,12 @@ export default function StudyBuddyApp() {
                 )}
               </div>
             ))}
-            {aiLoading && (
+
+            {(aiLoading || quizLoading) && (
               <p className="text-xs text-indigo-400 animate-pulse">
-                Μελέτη & σύνθεση απάντησης από τα PDF του μαθήματος...
+                {quizLoading
+                  ? `Σύνταξη ${quizCount} ουσιαστικών ερωτήσεων (${quizDifficulty}) από τις σημειώσεις σου...`
+                  : "Μελέτη & σύνθεση απάντησης από τα PDF του μαθήματος..."}
               </p>
             )}
             <div ref={aiEndRef} />
@@ -941,7 +1371,7 @@ export default function StudyBuddyApp() {
             />
             <button
               onClick={() => sendAiMessage()}
-              disabled={aiLoading}
+              disabled={aiLoading || quizLoading}
               className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 px-4 py-2.5 rounded-lg transition cursor-pointer"
             >
               <Send className="w-4 h-4" />
@@ -954,7 +1384,6 @@ export default function StudyBuddyApp() {
       <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end">
         {isChatOpen && (
           <div className="mb-3 w-80 sm:w-96 h-[460px] bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
-            {/* Pop-up Header */}
             <div className="bg-slate-800/90 px-4 py-3 border-b border-slate-700">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -974,7 +1403,6 @@ export default function StudyBuddyApp() {
               </div>
               <p className="text-[11px] text-slate-400 truncate mt-0.5">{courseName}</p>
 
-              {/* Online Συμφοιτητές στο ίδιο μάθημα */}
               {onlinePeers.length > 0 && (
                 <div className="flex flex-wrap gap-1 mt-2 max-h-14 overflow-y-auto">
                   {onlinePeers.map((peer) => (
@@ -998,7 +1426,6 @@ export default function StudyBuddyApp() {
               </div>
             )}
 
-            {/* Μηνύματα Συμφοιτητών */}
             <div className="flex-1 overflow-y-auto p-3 space-y-2">
               {peerMessages.length === 0 && !chatError && (
                 <div className="text-center text-slate-500 text-xs mt-12 px-4">
@@ -1029,7 +1456,6 @@ export default function StudyBuddyApp() {
               <div ref={peerEndRef} />
             </div>
 
-            {/* Input Chat */}
             <div className="p-2.5 bg-slate-950/80 border-t border-slate-800 flex gap-1.5">
               <input
                 value={peerInput}
@@ -1048,7 +1474,6 @@ export default function StudyBuddyApp() {
           </div>
         )}
 
-        {/* Floating Toggle Button κάτω δεξιά */}
         <button
           onClick={() => {
             setIsChatOpen(!isChatOpen);
