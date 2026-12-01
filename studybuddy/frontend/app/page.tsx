@@ -33,6 +33,7 @@ import {
   Swords,
   Play,
   Medal,
+  UserCheck,
 } from "lucide-react";
 
 const supabase = createClient(
@@ -48,6 +49,19 @@ interface StudentProfile {
   semester: string;
   active_course: string;
   last_seen: string;
+}
+
+interface StudentFileRecord {
+  user_id: string;
+  course_name: string;
+  file_name: string;
+  file_hash: string;
+}
+
+interface MatchedPeer extends StudentProfile {
+  matchScore: number;
+  matchReason: string;
+  sharedFileName?: string;
 }
 
 interface ChatMessage {
@@ -99,6 +113,23 @@ const DEFAULT_COURSES = [
   "Τεχνητή Νοημοσύνη",
 ];
 
+// Υπολογισμός SHA-256 hash του PDF στον browser για αναγνώριση ίδιων αρχείων
+async function computeFileHash(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  const hashBuffer = await crypto.subtle.digest("SHA-256", buffer);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Εξαγωγή λέξεων-κλειδιών από όνομα αρχείου για εύρεση παρόμοιων σημειώσεων
+function extractKeywords(filename: string): string[] {
+  return filename
+    .toLowerCase()
+    .replace(/\.pdf$/i, "")
+    .split(/[\s_\-.,()0-9]+/)
+    .filter((w) => w.length >= 4 && !["notes", "lecture", "pdf", "simeioseis", "dialexi"].includes(w));
+}
+
 export default function StudyBuddyApp() {
   // Auth & Profile State
   const [user, setUser] = useState<User | null>(null);
@@ -149,10 +180,11 @@ export default function StudyBuddyApp() {
   const [activeBattleId, setActiveBattleId] = useState<string | null>(null);
   const [battleShared, setBattleShared] = useState(false);
 
-  // Floating Pop-up Study Room State
+  // Floating Pop-up Study Room & Smart Squad Matching State
   const [isChatOpen, setIsChatOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
-  const [onlinePeers, setOnlinePeers] = useState<StudentProfile[]>([]);
+  const [onlinePeers, setOnlinePeers] = useState<MatchedPeer[]>([]);
+  const [onlySimilarPeers, setOnlySimilarPeers] = useState(false);
   const [peerMessages, setPeerMessages] = useState<ChatMessage[]>([]);
   const [peerInput, setPeerInput] = useState("");
   const [chatError, setChatError] = useState("");
@@ -345,12 +377,12 @@ export default function StudyBuddyApp() {
     }
   }, [peerMessages.length, isChatOpen]);
 
-  // 3. Online Presence
+  // 3. Smart Peer & Squad Matching (Ίδιο μάθημα + ίδια ή παρόμοια αρχεία)
   useEffect(() => {
     if (!user) return;
     let isMounted = true;
 
-    const syncPresence = async () => {
+    const syncSmartMatching = async () => {
       await supabase
         .from("student_profiles")
         .update({
@@ -360,25 +392,88 @@ export default function StudyBuddyApp() {
         .eq("id", user.id);
 
       const activeThreshold = new Date(Date.now() - 45 * 1000).toISOString();
-      const { data } = await supabase
+      const { data: peersData } = await supabase
         .from("student_profiles")
         .select("*")
         .eq("active_course", courseName)
         .gte("last_seen", activeThreshold);
 
-      if (isMounted && data) {
-        setOnlinePeers(data);
-      }
+      if (!isMounted || !peersData) return;
+
+      // Φέρνουμε τα αρχεία των φοιτητών για το συγκεκριμένο μάθημα
+      const { data: filesData } = await supabase
+        .from("student_files")
+        .select("user_id, course_name, file_name, file_hash")
+        .eq("course_name", courseName);
+
+      const allFiles: StudentFileRecord[] = filesData || [];
+      const myFiles = allFiles.filter((f) => f.user_id === user.id);
+      const myHashes = new Set(myFiles.map((f) => f.file_hash));
+      const myKeywords = new Set(myFiles.flatMap((f) => extractKeywords(f.file_name)));
+
+      const enrichedPeers: MatchedPeer[] = peersData.map((peer: StudentProfile) => {
+        if (peer.id === user.id) {
+          return {
+            ...peer,
+            matchScore: 100,
+            matchReason: "Εσύ",
+          };
+        }
+
+        const peerFiles = allFiles.filter((f) => f.user_id === peer.id);
+        const exactFileMatch = peerFiles.find((f) => myHashes.has(f.file_hash));
+
+        if (exactFileMatch) {
+          return {
+            ...peer,
+            matchScore: 98,
+            matchReason: "Ίδιο PDF",
+            sharedFileName: exactFileMatch.file_name,
+          };
+        }
+
+        // Έλεγχος παρόμοιων αρχείων μέσω λέξεων-κλειδιών
+        const similarFileMatch = peerFiles.find((f) =>
+          extractKeywords(f.file_name).some((kw) => myKeywords.has(kw))
+        );
+
+        if (similarFileMatch) {
+          return {
+            ...peer,
+            matchScore: 82,
+            matchReason: "Παρόμοιο αρχείο",
+            sharedFileName: similarFileMatch.file_name,
+          };
+        }
+
+        if (profile && peer.semester === profile.semester) {
+          return {
+            ...peer,
+            matchScore: 65,
+            matchReason: "Ίδιο μάθημα & εξάμηνο",
+          };
+        }
+
+        return {
+          ...peer,
+          matchScore: 50,
+          matchReason: "Ίδιο μάθημα",
+        };
+      });
+
+      // Ταξινόμηση με βάση το υψηλότερο Match Score
+      enrichedPeers.sort((a, b) => b.matchScore - a.matchScore);
+      setOnlinePeers(enrichedPeers);
     };
 
-    syncPresence();
-    const presenceInterval = setInterval(syncPresence, 10000);
+    syncSmartMatching();
+    const presenceInterval = setInterval(syncSmartMatching, 10000);
 
     return () => {
       isMounted = false;
       clearInterval(presenceInterval);
     };
-  }, [user, courseName]);
+  }, [user, courseName, profile]);
 
   // 4. Συγχρονισμός Study Room & Quiz Battle Messages
   useEffect(() => {
@@ -419,14 +514,21 @@ export default function StudyBuddyApp() {
     };
   }, [user, courseName]);
 
-  // Έξυπνο Ανέβασμα PDF (Auto-Detect)
+  // Έξυπνο Ανέβασμα PDF (Auto-Detect + File Hash για Smart Matching)
   const handlePdfUpload = async () => {
-    if (!file) return;
+    if (!file || !user) return;
     setUploading(true);
     setUploadStatus({
       type: "ok",
       text: "Ανάλυση PDF & αυτόματος εντοπισμός μαθήματος...",
     });
+
+    let fileHash = "";
+    try {
+      fileHash = await computeFileHash(file);
+    } catch {
+      fileHash = `${file.name}_${file.size}`;
+    }
 
     const formData = new FormData();
     formData.append("data", file);
@@ -448,6 +550,17 @@ export default function StudyBuddyApp() {
         } catch {
           // Fallback
         }
+
+        // Καταχώρηση fingerprint στο student_files για ομαδοποίηση με συμφοιτητές
+        await supabase.from("student_files").upsert(
+          {
+            user_id: user.id,
+            course_name: detectedCourse,
+            file_name: file.name,
+            file_hash: fileHash,
+          },
+          { onConflict: "user_id,course_name,file_hash" }
+        );
 
         setCoursesMap((prev) => {
           const existing = prev[detectedCourse] || {
@@ -684,7 +797,6 @@ ${difficultyGuide}
     }
   };
 
-  // Αποδοχή πρόκλησης Quiz Battle από συμφοιτητή
   const joinQuizBattle = (battle: BattlePayload) => {
     setQuizQuestions(battle.questions);
     setQuizDifficulty(
@@ -706,7 +818,6 @@ ${difficultyGuide}
     return score;
   };
 
-  // Υποβολή Quiz & αυτόματη καταχώρηση στο Battle Leaderboard (αν είναι ενεργό Battle)
   const handleQuizSubmit = async () => {
     setQuizSubmitted(true);
 
@@ -773,7 +884,6 @@ ${difficultyGuide}
     sendAiMessage(summaryPrompt);
   };
 
-  // Αποστολή κανονικού μηνύματος στο Study Room
   const sendPeerMessage = async () => {
     if (!peerInput.trim() || !user) return;
     const textToSend = peerInput.trim();
@@ -811,7 +921,7 @@ ${difficultyGuide}
     }
   };
 
-  // Υπολογισμός Leaderboard ανά battleId από τα μηνύματα του Study Room
+  // Υπολογισμός Leaderboard ανά battleId
   const battleScoresMap: Record<string, BattleScorePayload[]> = {};
   peerMessages.forEach((m) => {
     if (m.message.startsWith(SCORE_PREFIX)) {
@@ -820,7 +930,6 @@ ${difficultyGuide}
         if (!battleScoresMap[parsed.battleId]) {
           battleScoresMap[parsed.battleId] = [];
         }
-        // Κρατάμε το καλύτερο/τελευταίο σκορ ανά παίκτη
         const existingIdx = battleScoresMap[parsed.battleId].findIndex(
           (s) => s.player === parsed.player
         );
@@ -830,7 +939,7 @@ ${difficultyGuide}
           battleScoresMap[parsed.battleId].push(parsed);
         }
       } catch {
-        // Ignore malformed score
+        // Ignore
       }
     }
   });
@@ -847,7 +956,6 @@ ${difficultyGuide}
     );
   }
 
-  // Οθόνη Σύνδεσης / Εγγραφής
   if (!user) {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
@@ -968,6 +1076,15 @@ ${difficultyGuide}
     chunkCount: 0,
   };
 
+  // Φιλτράρισμα συμφοιτητών (όλοι στο μάθημα vs μόνο όσοι έχουν ίδιο/παρόμοιο αρχείο)
+  const displayedPeers = onlySimilarPeers
+    ? onlinePeers.filter((p) => p.id === user.id || p.matchScore >= 80)
+    : onlinePeers;
+
+  const squadMatchesCount = onlinePeers.filter(
+    (p) => p.id !== user.id && p.matchScore >= 80
+  ).length;
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-4 md:p-6 pb-20">
       {/* Header */}
@@ -987,6 +1104,18 @@ ${difficultyGuide}
         </div>
 
         <div className="flex items-center gap-3">
+          {squadMatchesCount > 0 && (
+            <button
+              onClick={() => {
+                setOnlySimilarPeers(true);
+                setIsChatOpen(true);
+              }}
+              className="flex items-center gap-1.5 bg-amber-950/70 hover:bg-amber-900/70 border border-amber-500/40 rounded-lg px-3 py-1.5 text-xs text-amber-200 transition cursor-pointer"
+            >
+              <UserCheck className="w-3.5 h-3.5 text-amber-400" />
+              <span>{squadMatchesCount} Squad Match (Ίδια/Παρόμοια αρχεία)</span>
+            </button>
+          )}
           <div className="hidden sm:flex items-center gap-2 bg-indigo-950/60 border border-indigo-500/40 rounded-lg px-3.5 py-1.5 text-xs text-indigo-200">
             <Layers className="w-3.5 h-3.5 text-indigo-400" />
             <span>Ενεργό Μάθημα:</span>
@@ -1003,9 +1132,9 @@ ${difficultyGuide}
 
       {/* Κύριο Workspace 2 Στηλών */}
       <main className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6 mt-6">
-        {/* Αριστερή Στήλη: Αυτόματο Ανέβασμα PDF & Ενότητες Μαθημάτων */}
+        {/* Αριστερή Στήλη */}
         <aside className="lg:col-span-4 space-y-5">
-          {/* Section 1: Έξυπνο Ανέβασμα PDF (Auto-Detect Μαθήματος) */}
+          {/* Section 1: Έξυπνο Ανέβασμα PDF (Auto-Detect) */}
           <section className="bg-slate-900 border border-indigo-500/40 rounded-xl p-4 space-y-3 shadow-md">
             <div className="flex items-center justify-between">
               <h2 className="font-semibold flex items-center gap-2 text-indigo-300 text-sm">
@@ -1017,8 +1146,8 @@ ${difficultyGuide}
             </div>
 
             <p className="text-[11px] text-slate-400">
-              Ανέβασε οποιοδήποτε PDF σημειώσεων και ο AI Agent θα εντοπίσει και θα δημιουργήσει
-              αυτόματα το μάθημα.
+              Ανέβασε PDF σημειώσεων: εντοπίζεται αυτόματα το μάθημα και σε συνδέει με συμφοιτητές
+              που έχουν το ίδιο ή παρόμοιο αρχείο.
             </p>
 
             <label className="flex flex-col items-center justify-center border border-dashed border-slate-700 hover:border-indigo-500 rounded-lg p-3.5 cursor-pointer transition bg-slate-950/50">
@@ -1055,7 +1184,7 @@ ${difficultyGuide}
             )}
           </section>
 
-          {/* Section 2: Μαθήματα & Αρχεία Επιλεγμένου Μαθήματος */}
+          {/* Section 2: Μαθήματα & Αρχεία */}
           <section className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3.5">
             <div className="flex items-center justify-between">
               <h2 className="font-semibold flex items-center gap-2 text-slate-200 text-sm">
@@ -1115,7 +1244,6 @@ ${difficultyGuide}
               })}
             </div>
 
-            {/* Λίστα PDF του επιλεγμένου μαθήματος */}
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5 space-y-1.5">
               <div className="flex items-center justify-between">
                 <p className="text-[11px] uppercase text-slate-400 font-semibold">
@@ -1146,7 +1274,7 @@ ${difficultyGuide}
           </section>
         </aside>
 
-        {/* Κεντρικός Χώρος Μελέτης (AI Tutor, Quiz Battle & Εργαλεία Ανάλυσης Ύλης) */}
+        {/* Κεντρικός Χώρος Μελέτης */}
         <section className="lg:col-span-8 bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col h-[80vh]">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-slate-800">
             <div>
@@ -1181,7 +1309,6 @@ ${difficultyGuide}
             </div>
           </div>
 
-          {/* Πάνελ Ρυθμίσεων Quiz */}
           {showQuizSetup && (
             <div className="mt-3 bg-slate-950 border border-emerald-500/40 rounded-xl p-4 space-y-3 shadow-lg">
               <div className="flex items-center justify-between">
@@ -1251,9 +1378,7 @@ ${difficultyGuide}
             </div>
           )}
 
-          {/* Περιοχή Ανάγνωσης, Quiz Battle & Συνομιλίας */}
           <div className="flex-1 overflow-y-auto py-4 space-y-4 pr-2">
-            {/* Διαδραστικό Quiz & Shared Battle UI */}
             {quizQuestions.length > 0 && (
               <div className="bg-slate-950/90 border border-emerald-500/40 rounded-2xl p-5 space-y-5 shadow-lg">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
@@ -1308,7 +1433,6 @@ ${difficultyGuide}
                   </div>
                 </div>
 
-                {/* Live Leaderboard μέσα στο Quiz (όταν είναι ενεργό Battle) */}
                 {activeBattleId && battleScoresMap[activeBattleId]?.length > 0 && (
                   <div className="bg-slate-900 border border-amber-500/30 rounded-xl p-3.5 space-y-2">
                     <p className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
@@ -1343,7 +1467,6 @@ ${difficultyGuide}
                   </div>
                 )}
 
-                {/* Κάρτα Αποτελεσμάτων & Αποτίμησης */}
                 {quizSubmitted && (
                   <div className="bg-indigo-950/80 border border-indigo-500/50 rounded-xl p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1379,7 +1502,6 @@ ${difficultyGuide}
                   </div>
                 )}
 
-                {/* Λίστα Ερωτήσεων */}
                 <div className="space-y-4">
                   {quizQuestions.map((q, qIdx) => {
                     const userChoice = selectedAnswers[qIdx];
@@ -1511,7 +1633,6 @@ ${difficultyGuide}
               </div>
             )}
 
-            {/* Empty State */}
             {aiMessages.length === 0 && quizQuestions.length === 0 && !quizLoading && (
               <div className="text-center text-slate-400 text-sm mt-16 max-w-md mx-auto space-y-2">
                 <BookOpen className="w-10 h-10 text-indigo-400/50 mx-auto mb-2" />
@@ -1519,13 +1640,12 @@ ${difficultyGuide}
                   Έτοιμοι για διάβασμα στο μάθημα «{courseName}»
                 </p>
                 <p className="text-xs text-slate-500">
-                  Πάτα «Περίληψη Ύλης», φτιάξε «Διαδραστικό Quiz» και προκάλεσε τους συμφοιτητές
-                  σου σε «Quiz Battle» μέσω του Study Room!
+                  Πάτα «Περίληψη Ύλης», φτιάξε «Διαδραστικό Quiz» ή δες στο Study Room ποιοι
+                  συμφοιτητές έχουν ανεβάσει τα ίδια αρχεία!
                 </p>
               </div>
             )}
 
-            {/* Μηνύματα AI Tutor */}
             {aiMessages.map((msg, idx) => (
               <div
                 key={idx}
@@ -1637,15 +1757,15 @@ ${difficultyGuide}
         </section>
       </main>
 
-      {/* FLOATING POP-UP LIVE STUDY ROOM (Κάτω Δεξιά Γωνία) */}
+      {/* FLOATING POP-UP LIVE STUDY ROOM & SMART SQUADS */}
       <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end">
         {isChatOpen && (
-          <div className="mb-3 w-80 sm:w-96 h-[480px] bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+          <div className="mb-3 w-80 sm:w-96 h-[510px] bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
             <div className="bg-slate-800/90 px-4 py-3 border-b border-slate-700">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Users className="w-4 h-4 text-emerald-400" />
-                  <span className="font-semibold text-sm text-emerald-300">Live Study Room</span>
+                  <span className="font-semibold text-sm text-emerald-300">Smart Study Squads</span>
                   <span className="text-[11px] bg-emerald-950 border border-emerald-700/60 text-emerald-300 px-2 py-0.5 rounded-full">
                     {onlinePeers.length} Online
                   </span>
@@ -1658,20 +1778,63 @@ ${difficultyGuide}
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              <p className="text-[11px] text-slate-400 truncate mt-0.5">{courseName}</p>
+              <div className="flex items-center justify-between mt-1">
+                <p className="text-[11px] text-slate-400 truncate max-w-[180px]">{courseName}</p>
+                <button
+                  onClick={() => setOnlySimilarPeers(!onlySimilarPeers)}
+                  className={`text-[10px] px-2 py-0.5 rounded-full border transition cursor-pointer ${
+                    onlySimilarPeers
+                      ? "bg-amber-500/20 border-amber-400 text-amber-200 font-semibold"
+                      : "bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {onlySimilarPeers ? "Μόνο Ίδια Αρχεία (ON)" : "Φίλτρο: Ίδια Αρχεία"}
+                </button>
+              </div>
 
-              {onlinePeers.length > 0 && (
-                <div className="flex flex-wrap gap-1 mt-2 max-h-14 overflow-y-auto">
-                  {onlinePeers.map((peer) => (
-                    <span
-                      key={peer.id}
-                      title={`${peer.department} — ${peer.semester}`}
-                      className="inline-flex items-center gap-1 text-[10px] bg-slate-900 border border-slate-700 px-2 py-0.5 rounded-full text-slate-200"
-                    >
-                      <Circle className="w-1.5 h-1.5 fill-emerald-400 text-emerald-400" />
-                      {peer.full_name}
-                    </span>
-                  ))}
+              {/* Λίστα Online Συμφοιτητών με Match Score & Κοινά Αρχεία */}
+              {displayedPeers.length > 0 && (
+                <div className="flex flex-col gap-1 mt-2 max-h-24 overflow-y-auto pr-1">
+                  {displayedPeers.map((peer) => {
+                    const isSelf = peer.id === user.id;
+                    const isHighMatch = !isSelf && peer.matchScore >= 80;
+                    return (
+                      <div
+                        key={peer.id}
+                        className={`flex items-center justify-between text-[10px] px-2.5 py-1 rounded-lg border ${
+                          isHighMatch
+                            ? "bg-amber-950/40 border-amber-500/40 text-amber-100"
+                            : "bg-slate-900 border-slate-700/80 text-slate-300"
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 truncate pr-1">
+                          <Circle className="w-1.5 h-1.5 fill-emerald-400 text-emerald-400 shrink-0" />
+                          <span className="font-medium truncate">{peer.full_name}</span>
+                          {!isSelf && (
+                            <span
+                              title={peer.sharedFileName || peer.matchReason}
+                              className={`px-1.5 py-0.2 rounded text-[9px] shrink-0 ${
+                                isHighMatch
+                                  ? "bg-amber-500/20 text-amber-300 font-semibold"
+                                  : "bg-slate-800 text-slate-400"
+                              }`}
+                            >
+                              {peer.matchReason}
+                            </span>
+                          )}
+                        </div>
+                        {!isSelf && (
+                          <span
+                            className={`font-bold shrink-0 ${
+                              isHighMatch ? "text-amber-400" : "text-emerald-400"
+                            }`}
+                          >
+                            {peer.matchScore}%
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1683,16 +1846,15 @@ ${difficultyGuide}
               </div>
             )}
 
-            {/* Ροή μηνυμάτων + Κάρτες Quiz Battle & Scores */}
             <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
               {peerMessages.length === 0 && !chatError && (
-                <div className="text-center text-slate-500 text-xs mt-12 px-4">
-                  Κανένα μήνυμα ακόμα για το «{courseName}». Στείλε μήνυμα ή ξεκίνα ένα Quiz Battle!
+                <div className="text-center text-slate-500 text-xs mt-10 px-4">
+                  Κανένα μήνυμα ακόμα για το «{courseName}». Στείλε μήνυμα στους συμφοιτητές που
+                  έχουν τα ίδια αρχεία!
                 </div>
               )}
 
               {peerMessages.map((m, idx) => {
-                // 1. Κάρτα Πρόκλησης Quiz Battle
                 if (m.message.startsWith(BATTLE_PREFIX)) {
                   try {
                     const battle: BattlePayload = JSON.parse(
@@ -1759,7 +1921,6 @@ ${difficultyGuide}
                   }
                 }
 
-                // 2. Ειδοποίηση ολοκλήρωσης σκορ
                 if (m.message.startsWith(SCORE_PREFIX)) {
                   try {
                     const scoreData: BattleScorePayload = JSON.parse(
@@ -1783,7 +1944,6 @@ ${difficultyGuide}
                   }
                 }
 
-                // 3. Κανονικό μήνυμα συνομιλίας
                 const isMe = profile
                   ? m.sender_name.startsWith(profile.full_name)
                   : m.sender_name === user.email?.split("@")[0];
@@ -1811,7 +1971,7 @@ ${difficultyGuide}
                 value={peerInput}
                 onChange={(e) => setPeerInput(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && sendPeerMessage()}
-                placeholder="Μήνυμα στους συμφοιτητές..."
+                placeholder="Μήνυμα στην ομάδα μελέτης..."
                 className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-emerald-500"
               />
               <button
@@ -1832,7 +1992,7 @@ ${difficultyGuide}
           className="relative flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-3 rounded-full shadow-lg shadow-emerald-950/50 transition cursor-pointer"
         >
           <MessageSquare className="w-5 h-5" />
-          <span className="text-sm font-medium">Study Room</span>
+          <span className="text-sm font-medium">Study Squads</span>
           <span className="text-xs bg-emerald-800 px-2 py-0.5 rounded-full">
             {onlinePeers.length}
           </span>
